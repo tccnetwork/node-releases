@@ -14,6 +14,11 @@ REPO="tccnetwork/node-releases"
 PREFIX="/opt/tcc"
 SVC="tcc-node"
 SNAPSHOT_PEER="109.123.234.223:43601"
+# Weak-subjectivity anchor. Without it the node believes whatever the snapshot peer
+# hands it — the node says so itself on first boot. Verified against two validators
+# independently on 2026-08-04; GUIDE.md shows how to check it yourself.
+CKPT_HEIGHT=60480
+CKPT_HASH="681696b08c3efc91a0c1161c6f9d0a5205fd904b725dbacb4bccfb7a9c51adcf"
 PEERS='"207.180.221.2:42600", "109.123.234.223:42601", "169.58.91.239:42601"'
 
 die() { echo "❌ $*" >&2; exit 1; }
@@ -64,6 +69,10 @@ transport           = "libp2p"
 
 snapshot_peer         = "$SNAPSHOT_PEER"
 state_sync_lag_blocks = 1000
+
+[checkpoint]
+height     = $CKPT_HEIGHT
+block_hash = "$CKPT_HASH"
 
 [node]
 key_seed = "$SEED"          # SECRET — never copy this to another machine

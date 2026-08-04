@@ -27,8 +27,8 @@ make sense.
 
 ```bash
 # 1. binary + checksum
-curl -LO https://github.com/tccnetwork/v4/releases/latest/download/tcc-node4
-curl -LO https://github.com/tccnetwork/v4/releases/latest/download/tcc-node4.sha256
+curl -LO https://github.com/tccnetwork/node-releases/releases/latest/download/tcc-node4
+curl -LO https://github.com/tccnetwork/node-releases/releases/latest/download/tcc-node4.sha256
 sha256sum -c tcc-node4.sha256          # MUST print: tcc-node4: OK
 sudo install -m755 tcc-node4 /opt/tcc/tcc-node4
 
