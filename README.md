@@ -15,6 +15,21 @@ nothing, and cannot be slashed. Becoming a validator is a separate, deliberate s
 **→ [Full guide](GUIDE.md)** — read it before staking anything. Chain 91338 carries
 real TCC and real NFTs, and a validator that misbehaves loses money permanently.
 
+## Tools
+
+| | |
+|---|---|
+| **[Network status](https://tccnetwork.github.io/node-releases/status.html)** | who is validating, who is voting, and how much failure the chain can still absorb — read from the chain, so it needs no agent and cannot be faked |
+| **[Config builder](https://tccnetwork.github.io/node-releases/config.html)** | generates your `node.toml`, with the weak-subjectivity anchor read live from the chain |
+
+Neither can install or monitor a node *for* you: the node's RPC is a raw TCP line
+protocol bound to loopback, so no web page — including ours — can talk to it. Checking
+your own node happens on your own box:
+
+```bash
+printf 'metrics\n' | nc -w3 127.0.0.1 43600
+```
+
 ## What is here
 
 | File | |

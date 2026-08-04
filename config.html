@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TCC node — config builder</title>
+<style>
+  :root{
+    --bg:#0a0b10; --surface:#14161f; --surface-2:#1a1d28; --surface-3:#232734;
+    --line:rgba(255,255,255,.07); --line-2:rgba(255,255,255,.13);
+    --text:#eef1f8; --dim:#9aa6bd; --mute:#66728a;
+    --accent:#7b6cff; --accent-2:#00d4ff; --grad:linear-gradient(135deg,#7b6cff,#4d7cff);
+    --green:#2fd97a; --amber:#ffb454; --red:#ff5d73;
+    --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1100px 560px at 50% -220px,rgba(123,108,255,.12),transparent 70%),var(--bg);
+       color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,system-ui,sans-serif;
+       -webkit-font-smoothing:antialiased}
+  .wrap{max-width:1080px;margin:0 auto;padding:34px 20px 80px}
+  h1{font-size:26px;font-weight:800;letter-spacing:-.6px;margin:0 0 4px}
+  .sub{color:var(--mute);font-size:14px;margin:0 0 24px}
+  .grid{display:grid;grid-template-columns:340px minmax(0,1fr);gap:20px;align-items:start}
+  @media(max-width:900px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:18px}
+  label{display:block;font-size:10.5px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;
+        color:var(--mute);margin:14px 0 6px}
+  label:first-child{margin-top:0}
+  input,select{width:100%;background:var(--surface-2);border:1px solid var(--line-2);color:var(--text);
+               border-radius:10px;padding:10px 12px;font:14px/1.4 inherit;font-family:var(--mono)}
+  input:focus,select:focus{outline:none;border-color:var(--accent)}
+  .seg{display:flex;gap:6px;background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:4px}
+  .seg button{flex:1;background:transparent;border:0;color:var(--dim);border-radius:9px;padding:9px 8px;
+              font:600 13px inherit;cursor:pointer}
+  .seg button.on{background:var(--grad);color:#fff}
+  .hint{font-size:11.5px;color:var(--mute);margin-top:6px;line-height:1.5}
+  pre{background:#0b0d13;border:1px solid var(--line-2);border-radius:12px;padding:16px;overflow:auto;
+      font-family:var(--mono);font-size:12.5px;line-height:1.6;margin:0}
+  .bar{display:flex;gap:8px;align-items:center;margin-bottom:10px;flex-wrap:wrap}
+  .bar h2{font-size:14px;margin:0;font-weight:700}
+  button.act{background:var(--grad);color:#fff;border:0;border-radius:10px;padding:8px 14px;font:700 13px inherit;cursor:pointer}
+  button.act.sec{background:var(--surface-3);color:var(--text)}
+  .warn{background:rgba(255,180,84,.10);border:1px solid rgba(255,180,84,.32);color:var(--amber);
+        border-radius:12px;padding:12px 14px;font-size:13px;margin-top:14px}
+  .ok{color:var(--green)} .bad{color:var(--red)}
+  .anchor{font-family:var(--mono);font-size:11.5px;color:var(--dim);word-break:break-all}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Node config builder</h1>
+  <p class="sub">Produces a <span style="font-family:var(--mono)">node.toml</span> for chain 91338. The weak-subjectivity anchor is read <b>live from the chain</b> when this page loads, so what you copy is never a stale value someone forgot to update.</p>
+
+  <div class="grid">
+    <div class="card">
+      <label>Role</label>
+      <div class="seg" id="role">
+        <button class="on" data-r="follower">Follower</button>
+        <button data-r="validator">Validator</button>
+      </div>
+      <div class="hint" id="roleHint"></div>
+
+      <label>Data directory</label>
+      <input id="dataDir" value="/opt/tcc/data">
+
+      <label>P2P port (must be reachable from the internet)</label>
+      <input id="p2p" value="42600">
+
+      <label>RPC port (loopback only — never expose it)</label>
+      <input id="rpc" value="43600">
+
+      <div id="valOnly" style="display:none">
+        <label>Staking address (the vault you registered)</label>
+        <input id="vault" placeholder="0x… 64 hex">
+        <div class="hint">Only fill this in <b>after</b> your <span style="font-family:var(--mono)">StakeRegisterV2</span> is accepted on chain. Setting it before that makes the node try to produce under a stake that does not exist.</div>
+      </div>
+
+      <div class="warn">
+        <b>The key is not generated here.</b> Your node key must be created on the
+        server and never leave it — a browser is the wrong place for it. The config
+        below leaves a placeholder; fill it from:
+        <div style="font-family:var(--mono);font-size:11.5px;margin-top:6px">tcc-keygen node-key-seed --staking-seed '&lt;secret&gt;'</div>
+      </div>
+    </div>
+
+    <div>
+      <div class="bar">
+        <h2>node.toml</h2>
+        <button class="act" id="copy">Copy</button>
+        <button class="act sec" id="dl">Download</button>
+        <span id="anchorState" class="hint" style="margin:0"></span>
+      </div>
+      <pre id="out">loading the anchor from the chain…</pre>
+
+      <div class="bar" style="margin-top:20px"><h2>Verify the anchor yourself</h2></div>
+      <pre id="verify"></pre>
+      <div class="hint">Two independent sources must return the same hash. If they disagree, stop — do not sync against either of them.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+// The anchor is fetched live rather than hardcoded, because a hardcoded one rots:
+// the older it gets, the longer a new node replays (≈256 blocks/min), and a value
+// nobody refreshes is the value everybody copies. Snapshots exist every 8640 blocks,
+// so the newest usable anchor is the highest multiple of that below the tip.
+const RPC = 'https://rpc2.tcc-coin.com/rpc';
+const SNAP_EVERY = 8640;
+const $ = id => document.getElementById(id);
+let anchor = null, role = 'follower';
+
+async function rpc(method, params = []) {
+  const r = await fetch(RPC, { method: 'POST', headers: { 'content-type': 'application/json' },
+                               body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || 'rpc error');
+  return j.result;
+}
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function build() {
+  const dir = $('dataDir').value.trim() || '/opt/tcc/data';
+  const p2p = $('p2p').value.trim() || '42600';
+  const rp = $('rpc').value.trim() || '43600';
+  const vault = ($('vault').value || '').trim().replace(/^0x/, '');
+
+  const anchorBlock = anchor
+    ? `# Weak-subjectivity anchor — read from the chain on ${anchor.when}.
+# Your node refuses any bootstrap snapshot whose block at this height does not hash
+# to this value, so a hostile snapshot peer is caught instead of believed.
+# VERIFY IT from a second source before trusting it (commands below).
+[checkpoint]
+height     = ${anchor.height}
+block_hash = "${anchor.hash}"`
+    : `# ⚠ The anchor could not be read from the chain. Do NOT run without one —
+# without it the node believes whatever the snapshot peer hands it.`;
+
+  const validatorBlock = role === 'validator' && vault
+    ? `\n# This node produces for the stake registered at this vault. Verify AFTER the
+# first restart:  printf 'keycheck\\n' | nc -w3 127.0.0.1 ${rp}
+staking_address = "${vault}"`
+    : role === 'validator'
+      ? `\n# staking_address = "<fill in after StakeRegisterV2 is accepted on chain>"`
+      : '';
+
+  $('out').textContent = `chain_id            = 91338
+block_interval_secs = 10
+transport           = "libp2p"
+
+# Bootstrap: state-sync from a public snapshot instead of replaying the chain from
+# genesis. With this set you do not need a genesis file. It is also the recovery
+# path — a node that falls further than state_sync_lag_blocks behind re-syncs on
+# restart instead of sitting stuck.
+snapshot_peer         = "109.123.234.223:43601"
+state_sync_lag_blocks = 1000
+
+${anchorBlock}
+
+[node]
+# SECRET. Generate ON THE SERVER, never copy it between machines:
+#   tcc-keygen node-key-seed --staking-seed '<a long secret phrase>'
+key_seed = "REPLACE_ME"
+
+data_dir = "${dir}"
+listen   = "0.0.0.0:${p2p}"
+rpc      = "127.0.0.1:${rp}"
+peers = [
+  "207.180.221.2:42600",
+  "109.123.234.223:42601",
+  "169.58.91.239:42601",
+]${validatorBlock}
+`;
+
+  $('verify').textContent = anchor
+    ? `printf 'blockhash ${anchor.height}\\n' | nc -w3 109.123.234.223 43601
+
+curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[${anchor.height}]}'
+
+# both must return
+# ${anchor.hash}`
+    : '(no anchor)';
+}
+
+$('role').onclick = e => {
+  const b = e.target.closest('button[data-r]'); if (!b) return;
+  role = b.dataset.r;
+  [...$('role').children].forEach(x => x.classList.toggle('on', x === b));
+  $('valOnly').style.display = role === 'validator' ? '' : 'none';
+  $('roleHint').innerHTML = role === 'validator'
+    ? 'Signs blocks. Can be slashed — permanently, for equivocation. Only after a week of clean follower operation.'
+    : 'Verifies every block, serves your own RPC, signs nothing. <b>Cannot be slashed.</b> Start here.';
+  build();
+};
+['dataDir', 'p2p', 'rpc', 'vault'].forEach(id => $(id).addEventListener('input', build));
+
+$('copy').onclick = async () => {
+  try { await navigator.clipboard.writeText($('out').textContent); $('copy').textContent = 'Copied'; }
+  catch { $('copy').textContent = 'Copy failed'; }
+  setTimeout(() => ($('copy').textContent = 'Copy'), 1400);
+};
+$('dl').onclick = () => {
+  const b = new Blob([$('out').textContent], { type: 'text/plain' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(b); a.download = 'node.toml'; a.click();
+  URL.revokeObjectURL(a.href);
+};
+
+(async () => {
+  $('role').dispatchEvent(new Event('click'));   // paint the follower hint
+  try {
+    const tip = await rpc('tcc_getChainTip');
+    const h = Math.floor((tip.height ?? 0) / SNAP_EVERY) * SNAP_EVERY;
+    const b = await rpc('tcc_getBlockByHeight', [h]);
+    const hash = String(b.hash || '').replace(/^0x/, '');
+    if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error('unexpected block hash');
+    anchor = { height: h, hash, when: new Date().toISOString().slice(0, 10) };
+    const age = (tip.height ?? 0) - h;
+    $('anchorState').innerHTML = `<span class="ok">anchor ${h.toLocaleString('en-US')}</span> · ${age.toLocaleString('en-US')} blocks to replay (~${Math.max(1, Math.round(age / 256))} min)`;
+  } catch (e) {
+    $('anchorState').innerHTML = `<span class="bad">could not read the anchor: ${esc(e.message)}</span>`;
+  }
+  build();
+})();
+</script>
+</body>
+</html>

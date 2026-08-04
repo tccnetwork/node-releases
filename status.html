@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TCC network status</title>
+<style>
+  :root{
+    --bg:#0a0b10; --surface:#14161f; --surface-2:#1a1d28; --surface-3:#232734;
+    --line:rgba(255,255,255,.07); --line-2:rgba(255,255,255,.13);
+    --text:#eef1f8; --dim:#9aa6bd; --mute:#66728a;
+    --accent:#7b6cff; --accent-2:#00d4ff;
+    --green:#2fd97a; --amber:#ffb454; --red:#ff5d73;
+    --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1100px 560px at 50% -220px,rgba(123,108,255,.12),transparent 70%),var(--bg);
+       color:var(--text);font:15px/1.55 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,system-ui,sans-serif;
+       -webkit-font-smoothing:antialiased}
+  .wrap{max-width:1080px;margin:0 auto;padding:34px 20px 80px}
+  h1{font-size:26px;font-weight:800;letter-spacing:-.6px;margin:0 0 4px}
+  .sub{color:var(--mute);font-size:14px;margin:0 0 24px}
+  .sub a{color:var(--accent-2);text-decoration:none}
+  .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(168px,1fr));gap:12px;margin-bottom:22px}
+  .tile{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+  .tile .k{font-size:10.5px;font-weight:800;letter-spacing:.7px;text-transform:uppercase;color:var(--mute)}
+  .tile .v{font-size:22px;font-weight:800;letter-spacing:-.5px;margin-top:5px;font-variant-numeric:tabular-nums}
+  .tile .n{font-size:11.5px;color:var(--mute);margin-top:3px}
+  .v.ok{color:var(--green)} .v.warn{color:var(--amber)} .v.bad{color:var(--red)}
+  table{width:100%;border-collapse:collapse;background:var(--surface);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+  th{font-size:10.5px;font-weight:800;letter-spacing:.6px;text-transform:uppercase;color:var(--mute);
+     text-align:left;padding:11px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
+  td{padding:12px 14px;border-bottom:1px solid var(--line);font-size:13.5px;vertical-align:top}
+  tr:last-child td{border-bottom:0}
+  .mono{font-family:var(--mono);font-size:12px}
+  .num{font-variant-numeric:tabular-nums;white-space:nowrap}
+  .pill{display:inline-flex;align-items:center;gap:6px;border-radius:999px;padding:3px 10px;font-size:11px;font-weight:700;white-space:nowrap}
+  .pill::before{content:'';width:6px;height:6px;border-radius:50%;background:currentColor}
+  .p-ok{background:rgba(47,217,122,.12);color:var(--green)}
+  .p-warn{background:rgba(255,180,84,.12);color:var(--amber)}
+  .p-bad{background:rgba(255,93,115,.12);color:var(--red)}
+  .bar{height:5px;border-radius:3px;background:var(--surface-3);margin-top:6px;overflow:hidden;min-width:90px}
+  .bar i{display:block;height:100%;background:var(--accent)}
+  .note{background:linear-gradient(90deg,rgba(123,108,255,.09),transparent);border:1px solid var(--line);
+        border-left:3px solid var(--accent);border-radius:12px;padding:12px 15px;font-size:13px;color:var(--dim);margin-top:22px}
+  .note b{color:var(--text)}
+  .err{color:var(--red);font-size:13.5px}
+  footer{color:var(--mute);font-size:12px;margin-top:24px;display:flex;gap:14px;flex-wrap:wrap;align-items:center}
+  @media(max-width:640px){
+    .hide-sm{display:none}
+    .wrap{padding:22px 14px 60px}
+    td,th{padding:10px}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>TCC network status</h1>
+  <p class="sub">Chain 91338 · read straight from the chain, so nothing here needs an agent on anyone's server and nothing here can be faked. Verify it yourself against any node: <span class="mono">tcc_listValidators</span>.</p>
+
+  <div class="tiles" id="tiles"></div>
+  <div id="body"></div>
+
+  <div class="note" id="explain"></div>
+
+  <footer>
+    <span id="stamp">—</span>
+    <span>·</span>
+    <a href="https://github.com/tccnetwork/node-releases/blob/main/GUIDE.md" style="color:var(--accent-2);text-decoration:none">Run a node</a>
+  </footer>
+</div>
+
+<script>
+// Everything on this page comes from two public JSON-RPC calls. There is no backend,
+// no database and no agent reporting in — which is the point: a status page you have
+// to trust is not a status page, it is an announcement.
+const RPC = 'https://rpc2.tcc-coin.com/rpc';
+const WEI = 10n ** 18n;
+const $ = id => document.getElementById(id);
+
+async function rpc(method, params = []) {
+  const r = await fetch(RPC, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  const j = await r.json();
+  if (j.error) throw new Error(j.error.message || 'rpc error');
+  return j.result;
+}
+
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const tcc = w => { try { return (BigInt(w) / WEI).toLocaleString('en-US'); } catch { return '0'; } };
+const short = a => { const s = String(a || '').replace(/^0x/, ''); return s.slice(0, 10) + '…' + s.slice(-4); };
+
+// A validator is judged on ONE thing: is it still voting? Stake is not health —
+// the biggest stake on the chain is worth nothing if it stopped signing.
+function health(v, tip) {
+  const behind = Math.max(0, tip - (v.last_vote_height || 0));
+  if (!v.last_vote_height) return { cls: 'p-bad', txt: 'never voted', behind };
+  if (behind <= 6)   return { cls: 'p-ok',   txt: 'voting', behind };
+  if (behind <= 60)  return { cls: 'p-warn', txt: `lagging ${behind}`, behind };
+  return { cls: 'p-bad', txt: `silent ${behind}`, behind };
+}
+
+function render(vals, tip) {
+  const height = tip.height ?? tip.head_height ?? 0;
+  const consensusTotal = vals.length ? BigInt(vals[0].consensus_total || '0') : 0n;
+  const rows = vals.map(v => ({ v, h: health(v, height) }));
+  const voting = rows.filter(r => r.h.cls === 'p-ok').length;
+
+  // Liveness needs >2/3 of CONSENSUS weight, which is not the same as >2/3 of stake:
+  // the vote-weight cap deliberately decouples them, so a huge staker cannot alone
+  // decide a block. Showing raw stake here would tell people the wrong thing.
+  const liveWeight = rows.filter(r => r.h.cls === 'p-ok')
+    .reduce((s, r) => s + BigInt(r.v.vote_weight || '0'), 0n);
+  const quorum = consensusTotal > 0n && liveWeight * 3n >= consensusTotal * 2n;
+
+  // "Quorum held" is a bad thing to show alone: with three validators at equal capped
+  // weight, exactly two voting IS exactly two thirds — green, and one failure from
+  // stopping. The number an operator actually needs is the MARGIN: how many of the
+  // validators currently voting could stop before the chain does.
+  let tolerance = 0;
+  if (quorum) {
+    const live = rows.filter(r => r.h.cls === 'p-ok')
+      .map(r => BigInt(r.v.vote_weight || '0')).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    let rest = liveWeight;
+    for (const w of live) {                 // drop the smallest first — the kindest case
+      rest -= w;
+      if (rest * 3n < consensusTotal * 2n) break;
+      tolerance++;
+    }
+  }
+
+  $('tiles').innerHTML = `
+    <div class="tile"><div class="k">Height</div><div class="v num">${height.toLocaleString('en-US')}</div>
+      <div class="n">finalized ${(tip.finalized_height ?? height).toLocaleString('en-US')}</div></div>
+    <div class="tile"><div class="k">Validators voting</div>
+      <div class="v num ${voting === vals.length ? 'ok' : voting ? 'warn' : 'bad'}">${voting} / ${vals.length}</div>
+      <div class="n">a validator is healthy if it votes</div></div>
+    <div class="tile"><div class="k">Quorum</div>
+      <div class="v ${quorum ? (tolerance ? 'ok' : 'warn') : 'bad'}">${quorum ? 'held' : 'LOST'}</div>
+      <div class="n">${quorum
+        ? (tolerance ? `${tolerance} more validator${tolerance > 1 ? 's' : ''} could stop` : 'no margin — one failure halts it')
+        : 'under 2/3 of voting weight is live'}</div></div>
+    <div class="tile"><div class="k">Total stake</div><div class="v num">${tcc(vals.reduce((s, v) => s + BigInt(v.total_stake || v.stake || '0'), 0n))}</div>
+      <div class="n">TCC, self + delegated</div></div>`;
+
+  $('body').innerHTML = `<table>
+    <thead><tr>
+      <th>Validator</th><th>Status</th><th class="hide-sm">Last vote</th>
+      <th>Stake</th><th>Voting weight</th><th class="hide-sm">Commission</th>
+    </tr></thead>
+    <tbody>${rows.map(({ v, h }) => {
+      const w = BigInt(v.vote_weight || '0');
+      const pct = consensusTotal > 0n ? Number(w * 10000n / consensusTotal) / 100 : 0;
+      const capped = BigInt(v.total_stake || v.stake || '0') > w;
+      return `<tr>
+        <td><div class="mono">${esc(short(v.staking_address || v.address))}</div>
+            <div class="n" style="font-size:11px;color:var(--mute)">${esc(v.state || '')}</div></td>
+        <td><span class="pill ${h.cls}">${esc(h.txt)}</span></td>
+        <td class="num hide-sm">${(v.last_vote_height || 0).toLocaleString('en-US')}
+            <div style="font-size:11px;color:var(--mute)">${h.behind ? h.behind + ' behind' : 'current'}</div></td>
+        <td class="num">${tcc(v.total_stake || v.stake)}</td>
+        <td class="num">${tcc(w)}<div class="bar"><i style="width:${Math.min(100, pct)}%"></i></div>
+            <div style="font-size:11px;color:var(--mute)">${pct.toFixed(1)}%${capped ? ' · capped' : ''}</div></td>
+        <td class="num hide-sm">${((v.commission_rate || 0) / 100).toFixed(2)}%</td>
+      </tr>`;
+    }).join('')}</tbody></table>`;
+
+  const anyCapped = rows.some(({ v }) => BigInt(v.total_stake || v.stake || '0') > BigInt(v.vote_weight || '0'));
+  $('explain').innerHTML =
+    `<b>Voting weight is not stake.</b> Weight is capped so no single validator can decide a block on its own — ` +
+    `stake still decides who gets into the set and what a slash costs, but not who wins a vote. ` +
+    (anyCapped ? `At least one validator here is at that cap: its stake column is larger than its weight column.` :
+                 `No validator is at the cap right now.`) +
+    `<br><br><b>Followers do not appear here, and that is correct.</b> A follower signs nothing, so the chain has ` +
+    `no record that it exists. Check your own with <span class="mono">printf 'finality\\n' | nc -w3 127.0.0.1 43600</span> on the box itself.`;
+
+  $('stamp').textContent = 'updated ' + new Date().toLocaleTimeString();
+}
+
+async function tick() {
+  try {
+    const [vals, tip] = await Promise.all([rpc('tcc_listValidators'), rpc('tcc_getChainTip')]);
+    render(Array.isArray(vals) ? vals : [], tip || {});
+  } catch (e) {
+    $('body').innerHTML = `<div class="err">Could not reach the public RPC: ${esc(e.message)}</div>`;
+    $('stamp').textContent = 'failed ' + new Date().toLocaleTimeString();
+  }
+}
+tick();
+setInterval(tick, 15000);
+</script>
+</body>
+</html>
