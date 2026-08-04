@@ -1,0 +1,68 @@
+# TCC node — releases and operator guide
+
+Everything needed to run a node on **TCC chain 91338**: the binary, its checksum, a
+config template, a systemd unit, and the guide.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tccnetwork/node-releases/main/install-node.sh -o install-node.sh
+less install-node.sh          # read it — it runs as root
+sudo bash install-node.sh
+```
+
+That installs a **follower**: it verifies every block and serves your own RPC, signs
+nothing, and cannot be slashed. Becoming a validator is a separate, deliberate step.
+
+**→ [Full guide](GUIDE.md)** — read it before staking anything. Chain 91338 carries
+real TCC and real NFTs, and a validator that misbehaves loses money permanently.
+
+## What is here
+
+| File | |
+|---|---|
+| [GUIDE.md](GUIDE.md) | install, run, become a validator, and the three rules that end one |
+| [node.toml.example](node.toml.example) | follower config, with the weak-subjectivity anchor |
+| [tcc-node.service](tcc-node.service) | systemd unit — watchdog and memory budget included |
+| [install-node.sh](install-node.sh) | does the above, with preflight checks |
+| Releases | `tcc-node4` (static x86_64 musl) + `tcc-node4.sha256` |
+
+## Verify what you run
+
+**The checksum is not optional.** A node binary you did not verify is a node binary
+somebody else chose for you:
+
+```bash
+sha256sum -c tcc-node4.sha256      # must print: tcc-node4: OK
+```
+
+**And do not trust this repository for the chain itself.** The config ships a
+weak-subjectivity anchor — a `(height, block_hash)` your node checks the bootstrap
+snapshot against, so a hostile snapshot peer is caught instead of believed. Confirm
+that value from two independent sources before you trust it:
+
+```bash
+printf 'blockhash 60480\n' | nc 109.123.234.223 43601
+curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[60480]}'
+```
+
+Both must return `681696b08c3efc91a0c1161c6f9d0a5205fd904b725dbacb4bccfb7a9c51adcf`.
+
+## What this repository does not give you
+
+The node source is not published here, so **you cannot rebuild this binary and
+compare it to the checksum yourself** — you are trusting that the published binary is
+what it claims. Said plainly because a checksum you cannot independently reproduce
+proves the download was not corrupted, not that the build is honest.
+
+If reproducible builds matter to you, say so — it is a reasonable thing to ask for
+and it is on the list.
+
+## Network
+
+| | |
+|---|---|
+| chain id | 91338 |
+| block time | ~10s |
+| public RPC | `https://rpc2.tcc-coin.com/rpc` |
+| seed peers | `207.180.221.2:42600` · `109.123.234.223:42601` · `169.58.91.239:42601` |
+| snapshot peer | `109.123.234.223:43601` |

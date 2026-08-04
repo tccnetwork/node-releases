@@ -1,0 +1,56 @@
+# TCC node — FOLLOWER configuration (chain 91338).
+#
+# This file as-is runs a safe, non-validating node: it verifies every block and
+# serves your own RPC, but signs nothing and cannot be slashed. Becoming a
+# validator is a separate, deliberate step — see docs/community-node-onboarding.md.
+
+chain_id            = 91338
+block_interval_secs = 10
+transport           = "libp2p"
+
+# Bootstrap. With snapshot_peer set, a fresh node state-syncs from a public
+# snapshot instead of replaying the whole chain — and no genesis file is needed.
+# It is also the recovery path: if this node ever falls further than
+# state_sync_lag_blocks behind, a restart re-syncs instead of sitting stuck.
+snapshot_peer         = "109.123.234.223:43601"
+state_sync_lag_blocks = 1000
+
+# ── weak-subjectivity anchor ───────────────────────────────────────────────
+# Without this the node bootstraps by TRUSTING WHOEVER ANSWERS `snapshot_peer` —
+# it says so itself on first boot. Whoever runs that peer could hand a brand-new
+# node an entirely fabricated chain and the node has nothing to check it against.
+#
+# The anchor breaks that: a (height, block_hash) you obtained from a DIFFERENT
+# channel than the peer serving the data. The node refuses any snapshot whose
+# block at that height does not hash to this value, so a hostile peer is caught
+# instead of believed.
+#
+# Verify it yourself before trusting this file — ask two independent sources and
+# see that they agree:
+#   printf 'blockhash 60480\n' | nc 109.123.234.223 43601
+#   curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' #     -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[60480]}'
+#
+# Confirmed 2026-08-04 against two validators independently.
+[checkpoint]
+height     = 60480
+block_hash = "681696b08c3efc91a0c1161c6f9d0a5205fd904b725dbacb4bccfb7a9c51adcf"
+
+[node]
+# SECRET. Generate ON THIS SERVER with:  tcc-keygen node-key-seed --staking-seed "<secret phrase>"
+# Do not reuse it anywhere, do not copy it between machines, do not paste it into chat.
+key_seed = "REPLACE_ME"
+
+data_dir = "/opt/tcc/data"
+listen   = "0.0.0.0:42600"     # must be reachable from the internet
+rpc      = "127.0.0.1:43600"   # LOOPBACK ONLY — the line RPC has no authentication
+
+peers = [
+  "207.180.221.2:42600",
+  "109.123.234.223:42601",
+  "169.58.91.239:42601",
+]
+
+# ── validators only ────────────────────────────────────────────────────────
+# Uncomment ONLY after StakeRegisterV2 has been accepted on chain, then restart
+# and verify with:  printf 'keycheck\n' | nc -w3 127.0.0.1 43600
+# staking_address = "<the vault address you registered>"

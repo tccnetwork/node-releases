@@ -1,0 +1,49 @@
+# TCC node (chain 91338) — community deployment.
+#
+# Type=notify + WatchdogSec is not decoration. The node reports liveness only while
+# its head is ADVANCING (or while nobody is ahead of it); a node that is wedged
+# behind the network stops reporting, systemd reaps it, and the boot path then
+# state-syncs the gap away. Without these two lines that self-healing never runs,
+# and a stuck node sits stuck for hours — which is exactly what happened on
+# 2026-08-01 before the watchdog was fixed.
+[Unit]
+Description=TCC v4 node (chain 91338)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+WatchdogSec=180
+User=tcc
+Group=tcc
+WorkingDirectory=/opt/tcc
+ExecStart=/opt/tcc/tcc-node4 --config /opt/tcc/node.toml
+Restart=always
+RestartSec=5
+LimitNOFILE=65535
+
+# RocksDB budget. The defaults assume a machine that is doing nothing else; these
+# keep a node inside ~2 GB on a small VPS. Raise them if you have the RAM.
+Environment=RUST_LOG=info
+Environment=TCC_BLOCK_CACHE_MB=256
+Environment=TCC_WRITE_BUFFER_SCALE=0.5
+Environment=TCC_DB_WRITE_BUFFER_MB=256
+Environment=TCC_MAX_OPEN_FILES=512
+Environment=TCC_PIN_L0_INDEX_FILTER=0
+# jemalloc returns freed pages to the OS instead of holding them; without this a
+# long-running node's RSS climbs and never comes back down.
+Environment=_RJEM_MALLOC_CONF=background_thread:true,dirty_decay_ms:10000,muzzy_decay_ms:10000
+# Soft ceiling: the kernel reclaims under pressure. Deliberately NOT MemoryMax —
+# a hard cap OOM-kills the node mid-block, and a restart loop is worse than a fat
+# process.
+MemoryHigh=2G
+
+# Filesystem hardening — the node needs its data dir and nothing else.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/tcc
+
+[Install]
+WantedBy=multi-user.target

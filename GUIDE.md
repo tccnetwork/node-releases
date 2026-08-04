@@ -1,0 +1,300 @@
+# Running a TCC node — community guide (chain 91338)
+
+Two roles, in order. **Everyone starts as a follower.** A follower carries no risk:
+it verifies every block, serves your own RPC, and cannot be slashed because it never
+signs anything. Only once that has run cleanly for a week does becoming a validator
+make sense.
+
+> This is the **live** chain. It carries real TCC and real NFTs. A validator that
+> misbehaves loses money permanently — read *Three rules that end a validator* before
+> you stake anything.
+
+---
+
+## 0. What you need
+
+| | Minimum | Notes |
+|---|---|---|
+| OS | Linux x86_64 | the binary is static (musl) — no runtime deps |
+| RAM | 4 GB (follower) · 8 GB (validator) | RocksDB caches are capped in the template |
+| Disk | 40 GB SSD, growing | state + blocks; SSD matters, spinning disks fall behind |
+| Network | public IPv4, port `42600/tcp` inbound | peers must be able to dial you back |
+| Uptime | 24/7 | a validator that is down gets jailed |
+
+---
+
+## 1. Install
+
+```bash
+# 1. binary + checksum
+curl -LO https://github.com/tccnetwork/v4/releases/latest/download/tcc-node4
+curl -LO https://github.com/tccnetwork/v4/releases/latest/download/tcc-node4.sha256
+sha256sum -c tcc-node4.sha256          # MUST print: tcc-node4: OK
+sudo install -m755 tcc-node4 /opt/tcc/tcc-node4
+
+# 2. an unprivileged user for it
+sudo useradd -r -s /usr/sbin/nologin -d /opt/tcc tcc || true
+sudo mkdir -p /opt/tcc/data && sudo chown -R tcc:tcc /opt/tcc
+```
+
+Never skip the checksum. A node binary you did not verify is a node binary someone
+else chose for you.
+
+---
+
+## 2. Generate the node key
+
+The node needs its own key to sign blocks. Generate it **on the server**, and never
+copy it anywhere else.
+
+```bash
+# Sanity check: a static binary either runs on your kernel or it does not. With no
+# arguments it prints its usage — that is the check. (There is no --version flag.)
+/opt/tcc/tcc-node4
+
+tcc-keygen node-key-seed --staking-seed "<a long random phrase you keep secret>"
+```
+
+It prints:
+
+```
+# put this in the node config, [node] section:
+key_seed = "3f41…"   # SECRET
+# it derives staking address 8a57… — must equal the REGISTERED one
+```
+
+**Why a dedicated command exists.** There are two different seed derivations in this
+system — raw hex bytes for `key_seed`, and a blake3 KDF over a *string* for wallet
+seeds. Deriving the node key the wrong way produces a node that signs with a public
+key nobody registered: no error, no warning, and **the chain stops**. That happened at
+height 22975. Use `tcc-keygen node-key-seed` and nothing else.
+
+---
+
+## 3. Run as a follower
+
+`/opt/tcc/node.toml`:
+
+```toml
+chain_id            = 91338
+block_interval_secs = 10
+transport           = "libp2p"
+
+# Bootstrap: state-sync from a public snapshot server instead of replaying
+# 50k+ blocks from genesis. With this set you do NOT need a genesis file.
+snapshot_peer         = "109.123.234.223:43601"
+state_sync_lag_blocks = 1000
+
+# Weak-subjectivity anchor — see "The anchor is not optional" below. Verify it
+# from two independent sources before trusting it.
+[checkpoint]
+height     = 60480
+block_hash = "681696b08c3efc91a0c1161c6f9d0a5205fd904b725dbacb4bccfb7a9c51adcf"
+
+[node]
+key_seed  = "PASTE_FROM_STEP_2"      # SECRET — never share, never reuse
+data_dir  = "/opt/tcc/data"
+listen    = "0.0.0.0:42600"          # must be reachable from the internet
+rpc       = "127.0.0.1:43600"        # LOOPBACK ONLY — see the security note
+peers = [
+  "207.180.221.2:42600",
+  "109.123.234.223:42601",
+  "169.58.91.239:42601",
+]
+```
+
+### The anchor is not optional
+
+Notice what the config does NOT say: "trust whatever answers snapshot_peer". Without
+an anchor a fresh node believes whatever chain that peer hands it, and the node tells
+you so on first boot:
+
+```
+[fast-sync] ⚠ TRUST-ON-FIRST-USE: … NO weak-subjectivity checkpoint set —
+            a hostile peer could feed a fake chain
+```
+
+The `[checkpoint]` block in the template is a `(height, block_hash)` you obtained
+through a **different channel** than the peer serving the data — this repository. The
+node refuses any snapshot whose block at that height does not hash to that value, so
+a lying peer is caught rather than believed:
+
+```
+[fast-sync] from peer … → anchor height 60480 == checkpoint; anchor hash will be VERIFIED
+[boot-check] height=60480 state_root=88e9e4e2a13e anchor_block_state_root=88e9e4e2a13e match=true
+```
+
+**Do not take our word for the anchor either.** Ask two independent sources and see
+that they agree before you trust the value in the template:
+
+```bash
+printf 'blockhash 60480\n' | nc 109.123.234.223 43601
+curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[60480]}'
+```
+
+An old anchor is still a real anchor — safety does not decay. What decays is your
+patience: the node syncs state to exactly the anchor height and then **replays every
+block after it**, measured at **~256 blocks/minute** on a small VPS. So:
+
+| Anchor age | Blocks to replay | Catch-up |
+|---|---|---|
+| same day | ~5,000 | ~20 min |
+| 1 week | ~60,000 | ~4 h |
+| 1 month | ~260,000 | ~17 h |
+
+That is the only cost of a stale anchor, and it is why the value here is refreshed —
+not because an old one is unsafe. If yours is far behind, take a newer one from this
+repo (and verify it) rather than waiting.
+
+Install the service unit from `deploy/tcc-node.service`, then:
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now tcc-node
+journalctl -u tcc-node -f
+```
+
+You are healthy when your height tracks the public RPC:
+
+```bash
+printf 'finality\n' | nc -w3 127.0.0.1 43600
+curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getChainTip","params":[]}'
+```
+
+A gap of 1–2 blocks is normal. A gap that grows is not — see *Troubleshooting*.
+
+### Why the RPC must stay on loopback
+
+The node's line RPC has **no authentication** and sheds connections past a fixed cap.
+Exposing it to the internet gives strangers a control channel and, once the cap is
+hit, your own node stops answering — which looks exactly like "the chain stopped".
+If you want a public RPC, put the gateway in front of it, not the node.
+
+---
+
+## 4. Becoming a validator
+
+Do this only after a week of clean follower operation.
+
+### The four roles — this is the part worth understanding
+
+A stake is not one wallet. It is four distinct things, and keeping them apart is what
+makes a hacked server survivable:
+
+| Role | What it is | Where it lives | What it can do |
+|---|---|---|---|
+| **owner** | a real wallet (cold) | **never on the server** | the ONLY key that may unbond, change payout, or rotate the consensus key |
+| **consensus** | `key_seed` in `node.toml` | hot, on the node, 24/7 | signs blocks and votes — **cannot move a single coin** |
+| **payout** | a wallet you choose | anywhere (cold recommended) | rewards land here, fixed on-chain |
+| **staking address** | the vault | on-chain only | **has no private key**; it just holds the stake balance |
+
+If your server is compromised, the attacker gets the consensus key — with which they
+can sign blocks and nothing else. Your owner key, still cold, then rotates that key
+out with `StakeRotateConsensusKey` and the attacker is locked out. Your stake and your
+income were never reachable.
+
+**This is why the old single-key registration (`StakeRegister`, 0x10) is not accepted
+for community validators.** In that model the key that can withdraw your stake has to
+sit hot on the box 24/7, and there is no rotation path: one compromised server and
+everything is gone at once.
+
+### What to send the network operators
+
+1. **owner address** — the cold wallet that will sign the registration
+2. **payout address** — where rewards land (may equal owner)
+3. **consensus public key** — printed by step 2; **send the PUBKEY, never the seed**
+4. **node name** and the **public IP** your node listens on
+
+You do *not* pick the staking address from anyone — it is simply a fresh address you
+name as the vault.
+
+### Registering
+
+Built by the gateway, signed by your **cold owner key** (never on the server):
+
+```
+tcc_buildUnsignedStakeRegister(
+  owner,                # cold wallet
+  staking_address,      # the vault (fresh, unused address)
+  self_stake_wei,       # your self-bond
+  commission_bps,       # 0..10000  (500 = 5%)
+  consensus_pubkey_hex, # from step 2
+  payout                # reward destination
+)
+```
+
+This produces a `StakeRegisterV2` (0x16) — the three-key form.
+
+### Then, in order
+
+```bash
+# 1. tell the node which stake it acts for
+#    [node] staking_address = "<the vault address>"
+sudo systemctl restart tcc-node
+
+# 2. VERIFY BEFORE YOU TRUST IT — this is not optional
+printf 'keycheck\n' | nc -w3 127.0.0.1 43600
+```
+
+`keycheck` answers whether the key on this box is the key the chain expects for that
+stake. If it does not pass, **stop and fix it before the node is scheduled to
+produce** — a validator signing under an unregistered key is how the chain halted at
+22975.
+
+Validators are admitted **one at a time, across epoch boundaries**, and the set is
+rate-limited to 2 joins per epoch. Changing the validator set at an epoch boundary is
+what deadlocked this chain on 2026-07-29; the limit is deliberate. Expect to wait.
+
+---
+
+## 5. Three rules that end a validator
+
+**1. Never copy another node's `data/` directory.**
+It carries that node's *pending double-sign accusations*. On 2026-07-30 a freshly
+seeded node re-submitted a day-old accusation, an honest validator was slashed,
+95,921 TCC were burned, the address was tombstoned forever, and the live set dropped
+from 2 to 1. Always sync from scratch — that is what `snapshot_peer` is for.
+
+**2. Never run two processes with the same key.**
+Two instances signing at the same height is equivocation. The penalty is a
+**permanent tombstone**: the stake is burned and that address can never validate
+again, ever. There is no appeal and no recovery. This includes "just testing the new
+server while the old one is still up".
+
+**3. Never expose the node RPC.**
+See §3.
+
+---
+
+## 6. Troubleshooting
+
+**Height stopped advancing, RPC stopped answering.**
+Gossip only pushes *new* blocks — nothing backfills a gap. A node that misses a
+stretch of blocks rejects every tip block afterwards (it cannot know a future epoch's
+validator set) and stays stuck. The service unit ships with a watchdog that detects
+exactly this and restarts the node, whose boot path then state-syncs the gap away. If
+you see `WITHHOLDING ping` followed by a restart in the log, that is the system
+working, not failing.
+
+**`[reject] proposer not in the validator set for its epoch`**
+Almost always a symptom of *your node being behind*, not an error on the network. Ask
+a healthy node for its height first: if the network is advancing, you are the one
+stuck.
+
+**`⛔ this genesis has ZERO validators`**
+Your node started its own empty one-node chain and can never join. `snapshot_peer` was
+unreachable or unset. Fix it, then wipe **both** `data/` and its sibling
+`data.lastsign` before retrying.
+
+**Jailed for downtime.**
+Restart, catch up, and the owner key re-activates the stake. Downtime jail burns
+self-stake only; delegations are untouched.
+
+---
+
+## 7. Leaving cleanly
+
+Deactivate with the owner key, wait out the unbonding period, then withdraw. Tell the
+operators first: a validator vanishing without notice shrinks the active set, and a
+set that gets too small cannot safely change itself.
