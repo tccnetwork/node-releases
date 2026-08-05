@@ -55,12 +55,12 @@ snapshot against, so a hostile snapshot peer is caught instead of believed. Conf
 that value from two independent sources before you trust it:
 
 ```bash
-printf 'blockhash 60480\n' | nc 109.123.234.223 43601
+printf 'blockhash 69120\n' | nc 109.123.234.223 43601
 curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[60480]}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[69120]}'
 ```
 
-Both must return `681696b08c3efc91a0c1161c6f9d0a5205fd904b725dbacb4bccfb7a9c51adcf`.
+Both must return `d4208b57f24be7a83ec8327e290ee0f5483f0a399dede67bc2d42061c9e3fb7e`.
 
 ## What this repository does not give you
 

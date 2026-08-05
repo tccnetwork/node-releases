@@ -88,8 +88,8 @@ state_sync_lag_blocks = 1000
 # Weak-subjectivity anchor — see "The anchor is not optional" below. Verify it
 # from two independent sources before trusting it.
 [checkpoint]
-height     = 60480
-block_hash = "681696b08c3efc91a0c1161c6f9d0a5205fd904b725dbacb4bccfb7a9c51adcf"
+height     = 69120
+block_hash = "d4208b57f24be7a83ec8327e290ee0f5483f0a399dede67bc2d42061c9e3fb7e"
 
 [node]
 key_seed  = "PASTE_FROM_STEP_2"      # SECRET — never share, never reuse
@@ -120,17 +120,19 @@ node refuses any snapshot whose block at that height does not hash to that value
 a lying peer is caught rather than believed:
 
 ```
-[fast-sync] from peer … → anchor height 60480 == checkpoint; anchor hash will be VERIFIED
-[boot-check] height=60480 state_root=88e9e4e2a13e anchor_block_state_root=88e9e4e2a13e match=true
+[fast-sync] from peer … → anchor height N == checkpoint; anchor hash will be VERIFIED
+[boot-check] height=N state_root=88e9e4e2a13e anchor_block_state_root=88e9e4e2a13e match=true
 ```
+
+*(captured from a real install; `N` was the anchor shipped at the time.)*
 
 **Do not take our word for the anchor either.** Ask two independent sources and see
 that they agree before you trust the value in the template:
 
 ```bash
-printf 'blockhash 60480\n' | nc 109.123.234.223 43601
+printf 'blockhash 69120\n' | nc 109.123.234.223 43601
 curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[60480]}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[69120]}'
 ```
 
 An old anchor is still a real anchor — safety does not decay. What decays is your
