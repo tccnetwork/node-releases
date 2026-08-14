@@ -29,14 +29,25 @@ say() { printf '  %-34s %s\n' "$1" "$2"; }
 command -v systemctl >/dev/null || die "systemd required"
 
 echo "== preflight =="
+# CPU. Measured on the live chain 2026-08-14: a node averages ~0.2 of one core, and
+# about 0.4 with blocks full (ML-DSA-65 verification is 0.56 ms per signature, so a
+# full 4096-tx block costs ~2.3 s of CPU against a 10 s block). Steady running is
+# therefore cheap — the requirement exists for the two phases that are NOT steady:
+# the initial state-sync, and catching up after downtime. A warning, not a refusal:
+# a smaller box will follow a quiet chain, it just has no margin.
+CORES=$(nproc 2>/dev/null || echo 0)
+say "cpu cores" "$CORES"
+[ "${CORES:-0}" -ge 6 ] || echo "  ⚠ under 6 cores — fine while the chain is quiet, but state-sync and catch-up will crawl"
 # Disk. The chain is tens of GB and grows; running out mid-write is how a DB gets
-# corrupted, so refuse early rather than fail halfway.
+# corrupted, so refuse early rather than fail halfway. Growth is ~240 MB/day measured
+# across three nodes, so 100G is roughly fourteen months before you must plan.
 FREE_GB=$(df -BG --output=avail "$(dirname "$PREFIX")" | tail -1 | tr -dc '0-9')
 say "free disk" "${FREE_GB}G"
-[ "${FREE_GB:-0}" -ge 40 ] || die "need at least 40G free under $(dirname "$PREFIX")"
+[ "${FREE_GB:-0}" -ge 100 ] || die "need at least 100G free under $(dirname "$PREFIX")"
+# RAM. Steady state is ~1 GB per node; 8 GB leaves room for sync bursts and the OS.
 RAM_MB=$(free -m | awk '/^Mem:/{print $2}')
 say "ram" "${RAM_MB}M"
-[ "${RAM_MB:-0}" -ge 3500 ] || echo "  ⚠ under 4G RAM — a follower may keep up, a validator will not"
+[ "${RAM_MB:-0}" -ge 7500 ] || echo "  ⚠ under 8G RAM — a follower may keep up, a validator will not"
 
 echo
 echo "== download + verify =="

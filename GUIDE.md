@@ -16,8 +16,9 @@ make sense.
 | | Minimum | Notes |
 |---|---|---|
 | OS | Linux x86_64 | the binary is static (musl) — no runtime deps |
-| RAM | 4 GB (follower) · 8 GB (validator) | RocksDB caches are capped in the template |
-| Disk | 40 GB SSD, growing | state + blocks; SSD matters, spinning disks fall behind |
+| CPU | 6 cores | a node averages ~0.2 of one core, ~0.4 with blocks full; the rest is headroom for state-sync and catch-up |
+| RAM | 8 GB | steady state is ~1 GB per node; the margin absorbs sync bursts and leaves room for the OS |
+| Disk | 100 GB SSD, growing | grows ~240 MB/day (measured across three nodes) ⇒ roughly fourteen months; SSD matters, spinning disks fall behind |
 | Network | public IPv4, port `42600/tcp` inbound | peers must be able to dial you back |
 | Uptime | 24/7 | a validator that is down gets jailed |
 
