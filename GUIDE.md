@@ -16,11 +16,36 @@ make sense.
 | | Minimum | Notes |
 |---|---|---|
 | OS | Linux x86_64 | the binary is static (musl) — no runtime deps. **On Windows, see below.** |
-| CPU | 6 cores | a node averages ~0.2 of one core, ~0.4 with blocks full; the rest is headroom for state-sync and catch-up |
+| CPU | 4 cores | steady state is a fraction of ONE core — measured 6.4% and 13.9% on the two validators. The cores are headroom for state-sync and catch-up, not for running. **On 4 cores set `TCC_MAX_BACKGROUND_JOBS=2`** — see below. 6 cores is the comfortable number for a validator |
 | RAM | 8 GB | steady state is ~1 GB per node; the margin absorbs sync bursts and leaves room for the OS |
 | Disk | 100 GB SSD, growing | grows ~240 MB/day (measured across three nodes) ⇒ roughly fourteen months; SSD matters, spinning disks fall behind |
 | Network | public IPv4, port `42600/tcp` inbound | peers must be able to dial you back |
 | Uptime | 24/7 | a validator that is down gets jailed |
+
+---
+
+### Why the core count is about catch-up, not about running
+
+A node at rest barely registers: measured across the two validators on this chain, the
+process averages **6.4%** and **13.9% of a single core**. If steady state were all that
+mattered, two cores would do.
+
+The headroom is for the one moment it matters — **state-sync, and replaying a backlog
+after downtime**. RocksDB compacts with `max_background_jobs = 4` by default, so during
+a heavy write burst compaction alone can occupy four threads, on top of the node's own
+~25. That burst is precisely when you cannot afford to be slow, because a node that
+cannot catch up stays behind.
+
+So on a 4-core machine, cap compaction rather than letting it take the whole box:
+
+```bash
+# in the systemd unit, or the environment the node runs in
+Environment=TCC_MAX_BACKGROUND_JOBS=2
+```
+
+That trades a slower sync for a machine that stays responsive during one. A **follower**
+on 4 cores with that setting is fine. For a **validator**, prefer 6: missing your slot
+because compaction was busy is a real cost, and the extra cores are cheap next to it.
 
 ---
 
