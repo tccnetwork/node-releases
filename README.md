@@ -12,6 +12,11 @@ sudo bash install-node.sh
 That installs a **follower**: it verifies every block and serves your own RPC, signs
 nothing, and cannot be slashed. Becoming a validator is a separate, deliberate step.
 
+**On Windows?** There is no native Windows build, and one would be a worse node — it
+would lose the allocator, the watchdog and the key file permissions the node relies on.
+Run it under WSL2 instead, which uses this same binary: see
+**[Windows: run it under WSL2](GUIDE.md#windows-run-it-under-wsl2)**.
+
 **→ [Full guide](GUIDE.md)** — read it before staking anything. Chain 91338 carries
 real TCC and real NFTs, and a validator that misbehaves loses money permanently.
 

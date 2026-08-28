@@ -15,12 +15,86 @@ make sense.
 
 | | Minimum | Notes |
 |---|---|---|
-| OS | Linux x86_64 | the binary is static (musl) — no runtime deps |
+| OS | Linux x86_64 | the binary is static (musl) — no runtime deps. **On Windows, see below.** |
 | CPU | 6 cores | a node averages ~0.2 of one core, ~0.4 with blocks full; the rest is headroom for state-sync and catch-up |
 | RAM | 8 GB | steady state is ~1 GB per node; the margin absorbs sync bursts and leaves room for the OS |
 | Disk | 100 GB SSD, growing | grows ~240 MB/day (measured across three nodes) ⇒ roughly fourteen months; SSD matters, spinning disks fall behind |
 | Network | public IPv4, port `42600/tcp` inbound | peers must be able to dial you back |
 | Uptime | 24/7 | a validator that is down gets jailed |
+
+---
+
+### Windows: run it under WSL2
+
+**There is no native Windows build, and adding one would ship you a worse node.**
+Three things the node depends on do not exist on Windows: it registers jemalloc as its
+global allocator (the crate has no MSVC support, and running on an untested allocator
+is what caused weeks of unexplained memory growth here before it was found), it reports
+liveness to a systemd watchdog over a Unix socket so a hung node gets restarted, and it
+creates its private key with `0600` permissions. A Windows port would silently drop all
+three — on a validator, that is the part that costs money.
+
+WSL2 is not a workaround for that. It runs the **same musl binary** with the same
+allocator and the same systemd unit, so nothing above is lost.
+
+```powershell
+# in PowerShell as Administrator
+wsl --install -d Ubuntu
+```
+
+Then, inside Ubuntu, enable systemd — the unit in this repo needs it, and WSL does not
+turn it on by default:
+
+```bash
+sudo tee /etc/wsl.conf >/dev/null <<'EOF'
+[boot]
+systemd=true
+EOF
+```
+
+Run `wsl --shutdown` in PowerShell, reopen Ubuntu, and follow this guide from section 1
+unchanged.
+
+**Four things that will bite you, in the order they usually do:**
+
+**Keep the data on the Linux filesystem.** Put `/opt/tcc` where the install puts it and
+never on `/mnt/c/...`. Windows drives are reached over a translation layer that is an
+order of magnitude slower for the many small synchronous writes RocksDB makes; a node
+on `/mnt/c` falls behind the chain and never catches up.
+
+**Inbound `42600/tcp` does not reach WSL on its own.** WSL2 sits behind NAT, so peers
+dialling you hit Windows and stop there. Forward it, replacing the address with what
+`ip -4 addr show eth0` prints inside WSL:
+
+```powershell
+netsh interface portproxy add v4tov4 listenport=42600 listenaddress=0.0.0.0 `
+      connectport=42600 connectaddress=<WSL_IP>
+New-NetFirewallRule -DisplayName "TCC node p2p" -Direction Inbound `
+      -LocalPort 42600 -Protocol TCP -Action Allow
+```
+
+⚠ The WSL IP **changes on every reboot**, which quietly breaks the rule. Re-run it after
+a restart, or script it — a node that peers cannot dial back still syncs, but contributes
+nothing and, as a validator, gets jailed.
+
+**WSL does not start at boot.** Nothing runs until a user logs in and opens it. For a
+follower that is merely annoying. For a validator it is disqualifying: see *Three rules
+that end a validator*. Set the Ubuntu distro to start via Task Scheduler at boot, or do
+not validate from this machine.
+
+**Give it memory explicitly.** WSL2 claims up to half the host RAM and returns it
+reluctantly. In `%USERPROFILE%\.wslconfig`:
+
+```ini
+[wsl2]
+memory=8GB
+swap=2GB
+```
+
+**Our recommendation:** WSL2 is a reasonable way to run a **follower** and to learn the
+chain. For a **validator**, the uptime requirement is 24/7 and the two failure modes
+above — reboot loses the port forward, login gates the whole VM — are exactly the ones
+that get a validator jailed. Use a Linux VPS for that.
 
 ---
 
