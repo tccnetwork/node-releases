@@ -12,7 +12,7 @@ transport           = "libp2p"
 # snapshot instead of replaying the whole chain — and no genesis file is needed.
 # It is also the recovery path: if this node ever falls further than
 # state_sync_lag_blocks behind, a restart re-syncs instead of sitting stuck.
-snapshot_peer         = "109.123.234.223:43601"
+snapshot_peer         = "46.250.231.130:43604"
 state_sync_lag_blocks = 1000
 
 # ── weak-subjectivity anchor ───────────────────────────────────────────────
@@ -44,10 +44,16 @@ data_dir = "/opt/tcc/data"
 listen   = "0.0.0.0:42600"     # must be reachable from the internet
 rpc      = "127.0.0.1:43600"   # LOOPBACK ONLY — the line RPC has no authentication
 
+# Seeds are deliberately NOT validators. A new node state-syncs a full state dump
+# from whoever it bootstraps against, and on 2026-08-28 one operator doing exactly
+# that pushed a validator from 0.9 GB to 8.2 GB, left the host with 823 MB free,
+# stalled its consensus loop for 79 s and wedged the chain at votes=1. Point new
+# nodes at machines that sign nothing, so the cost of onboarding lands somewhere
+# that cannot take the chain down — and so the validators' addresses are not
+# published to the world in a config file.
 peers = [
-  "207.180.221.2:42600",
+  "46.250.231.130:42604",
   "109.123.234.223:42601",
-  "169.58.91.239:42601",
 ]
 
 # ── validators only ────────────────────────────────────────────────────────

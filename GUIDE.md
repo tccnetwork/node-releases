@@ -182,7 +182,7 @@ transport           = "libp2p"
 
 # Bootstrap: state-sync from a public snapshot server instead of replaying
 # 50k+ blocks from genesis. With this set you do NOT need a genesis file.
-snapshot_peer         = "109.123.234.223:43601"
+snapshot_peer         = "46.250.231.130:43604"
 state_sync_lag_blocks = 1000
 
 # Weak-subjectivity anchor — see "The anchor is not optional" below. Verify it
@@ -196,10 +196,10 @@ key_seed  = "PASTE_FROM_STEP_2"      # SECRET — never share, never reuse
 data_dir  = "/opt/tcc/data"
 listen    = "0.0.0.0:42600"          # must be reachable from the internet
 rpc       = "127.0.0.1:43600"        # LOOPBACK ONLY — see the security note
+# Seeds are deliberately NOT validators. See "Why the seeds are not validators".
 peers = [
-  "207.180.221.2:42600",
+  "46.250.231.130:42604",
   "109.123.234.223:42601",
-  "169.58.91.239:42601",
 ]
 ```
 
@@ -266,6 +266,28 @@ curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json
 
 A gap of 1–2 blocks is normal. A gap that grows is not — see *Troubleshooting*.
 
+---
+
+### Why the seeds are not validators
+
+`snapshot_peer` and `peers` above point at machines that **sign nothing**. That is
+deliberate, and it is the result of an outage rather than a preference.
+
+A new node bootstraps by pulling a full state dump from whoever it is pointed at. On
+2026-08-28 a single operator doing exactly that took the validator serving them from
+0.9 GB to 8.2 GB, left the host with 823 MB of 12 GB free, stalled its consensus loop
+for 79 seconds and wedged the chain at `votes=1` — the faucet went down with it. The
+config shipped at the time named all three validators, so the guide itself was the
+cause.
+
+Onboarding cost now lands on nodes that cannot take the chain down. It also stops
+publishing the validators' addresses to everyone who reads this file, which was never
+a good idea on its own.
+
+If you operate a node worth seeding from, tell us and it gets added here. More
+non-validator seeds is strictly better; more validator seeds is not.
+
+---
 ### Why the RPC must stay on loopback
 
 The node's line RPC has **no authentication** and sheds connections past a fixed cap.

@@ -151,7 +151,7 @@ transport           = "libp2p"
 # genesis. With this set you do not need a genesis file. It is also the recovery
 # path — a node that falls further than state_sync_lag_blocks behind re-syncs on
 # restart instead of sitting stuck.
-snapshot_peer         = "109.123.234.223:43601"
+snapshot_peer         = "46.250.231.130:43604"
 state_sync_lag_blocks = 1000
 
 ${anchorBlock}
@@ -164,10 +164,10 @@ key_seed = "REPLACE_ME"
 data_dir = "${dir}"
 listen   = "0.0.0.0:${p2p}"
 rpc      = "127.0.0.1:${rp}"
+# Seeds are deliberately NOT validators — see GUIDE.md.
 peers = [
-  "207.180.221.2:42600",
+  "46.250.231.130:42604",
   "109.123.234.223:42601",
-  "169.58.91.239:42601",
 ]${validatorBlock}
 `;
 
