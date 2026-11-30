@@ -125,11 +125,30 @@ that get a validator jailed. Use a Linux VPS for that.
 
 ## 1. Install
 
+**The quick way** — the installer does sections 1–3 for you (follower only):
+
 ```bash
-# 1. binary + checksum
+curl -fsSL https://github.com/tccnetwork/node-releases/releases/latest/download/install-node.sh -o install-node.sh
+less install-node.sh            # read it — it runs as root
+sudo bash install-node.sh
+```
+
+It checks the binary's **checksum and signature**, creates user `tcc`, generates the
+node key on this machine, writes `/opt/tcc/node.toml`, installs the service and starts
+it. For a later release: `sudo bash install-node.sh --upgrade` — same key, same data,
+and it rolls itself back if the new binary does not stay up.
+
+**By hand:**
+
+```bash
+# 1. binary, checksum and signature
 curl -LO https://github.com/tccnetwork/node-releases/releases/latest/download/tcc-node4
 curl -LO https://github.com/tccnetwork/node-releases/releases/latest/download/tcc-node4.sha256
+curl -LO https://github.com/tccnetwork/node-releases/releases/latest/download/tcc-node4.sig
 sha256sum -c tcc-node4.sha256          # MUST print: tcc-node4: OK
+echo 'tcc-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBj7uWF/FGm3ER/zqnyj7/4aiyOTiH49xA5HGF6SsP1q' > allowed_signers
+ssh-keygen -Y verify -f allowed_signers -I tcc-release -n tcc-release -s tcc-node4.sig < tcc-node4
+                                       # MUST print: Good "tcc-release" signature …
 sudo install -m755 tcc-node4 /opt/tcc/tcc-node4
 
 # 2. an unprivileged user for it
@@ -137,8 +156,12 @@ sudo useradd -r -s /usr/sbin/nologin -d /opt/tcc tcc || true
 sudo mkdir -p /opt/tcc/data && sudo chown -R tcc:tcc /opt/tcc
 ```
 
-Never skip the checksum. A node binary you did not verify is a node binary someone
-else chose for you.
+Never skip either check. The checksum sits next to the binary, so on its own it only
+proves the download was not damaged — anyone who could replace the binary could replace
+the checksum too. The **signature** is made with a key that never touches GitHub, so it
+proves the TCC maintainers built this file. The same signing key is published at
+<https://pitoall.com/node-signing-key.txt> (fingerprint
+`SHA256:l3QdfjiUGyd7asfujDnO6FMVagBlPS4sym/dxdts6uw`) — compare them; if they differ, stop.
 
 ---
 
@@ -182,14 +205,14 @@ transport           = "libp2p"
 
 # Bootstrap: state-sync from a public snapshot server instead of replaying
 # 50k+ blocks from genesis. With this set you do NOT need a genesis file.
-snapshot_peer         = "46.250.231.130:43604"
+snapshot_peer         = "109.123.234.223:43700"
 state_sync_lag_blocks = 1000
 
 # Weak-subjectivity anchor — see "The anchor is not optional" below. Verify it
 # from two independent sources before trusting it.
 [checkpoint]
-height     = 69120
-block_hash = "d4208b57f24be7a83ec8327e290ee0f5483f0a399dede67bc2d42061c9e3fb7e"
+height     = 1089000
+block_hash = "f2ec4e471396e65d59895a43e1bce89602a9b7372102f9b0fef5c9ea918cb36d"
 
 [node]
 key_seed  = "PASTE_FROM_STEP_2"      # SECRET — never share, never reuse
@@ -202,6 +225,12 @@ peers = [
   "109.123.234.223:42601",
 ]
 ```
+
+**Rule activation heights are built into the binary** for chain 91338 (from v4.2.0):
+locked voting 452,300 · contract rules 515,000 · state budget and node APY 574,000 · net
+state budget 628,000 · intrusion response 808,200. Do not set those keys yourself — a node
+with a different value applies different rules and forks off. Before v4.2.0 the template
+had none of them, and every node built from it stopped at 515,000.
 
 ### The anchor is not optional
 
@@ -230,9 +259,9 @@ a lying peer is caught rather than believed:
 that they agree before you trust the value in the template:
 
 ```bash
-printf 'blockhash 69120\n' | nc 109.123.234.223 43601
-curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[69120]}'
+printf 'blockhash 1089000\n' | nc 109.123.234.223 43700
+curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1089000]}'
 ```
 
 An old anchor is still a real anchor — safety does not decay. What decays is your
@@ -260,7 +289,7 @@ You are healthy when your height tracks the public RPC:
 
 ```bash
 printf 'finality\n' | nc -w3 127.0.0.1 43600
-curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
+curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getChainTip","params":[]}'
 ```
 
@@ -414,6 +443,17 @@ unreachable or unset. Fix it, then wipe **both** `data/` and its sibling
 **Jailed for downtime.**
 Restart, catch up, and the owner key re-activates the stake. Downtime jail burns
 self-stake only; delegations are untouched.
+
+---
+
+**`no stored snapshot at checkpoint height` or `peer does not support headers`**
+Your `snapshot_peer` is old. It must be `109.123.234.223:43700` — the public fast-sync
+gate, which answers only the read-only commands a new node needs. `sudo bash
+install-node.sh --upgrade` fixes the line for you.
+
+**Stopped at 515,000 / 574,000 / 628,000 / 808,200 with a state-root mismatch.**
+You are on a release older than v4.2.0. Upgrade, then wipe `data/` and `data.lastsign`
+and let it re-sync from the anchor.
 
 ---
 

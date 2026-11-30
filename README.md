@@ -60,12 +60,12 @@ snapshot against, so a hostile snapshot peer is caught instead of believed. Conf
 that value from two independent sources before you trust it:
 
 ```bash
-printf 'blockhash 69120\n' | nc 109.123.234.223 43601
-curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[69120]}'
+printf 'blockhash 1089000\n' | nc 109.123.234.223 43700
+curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1089000]}'
 ```
 
-Both must return `d4208b57f24be7a83ec8327e290ee0f5483f0a399dede67bc2d42061c9e3fb7e`.
+Both must return `f2ec4e471396e65d59895a43e1bce89602a9b7372102f9b0fef5c9ea918cb36d`.
 
 ## What this repository does not give you
 
@@ -83,6 +83,6 @@ and it is on the list.
 |---|---|
 | chain id | 91338 |
 | block time | ~10s |
-| public RPC | `https://rpc2.tcc-coin.com/rpc` |
-| seed peers | `207.180.221.2:42600` · `109.123.234.223:42601` · `169.58.91.239:42601` |
-| snapshot peer | `109.123.234.223:43601` |
+| public RPC | `https://rpc2.pitoall.com/rpc` |
+| seed peers | `109.123.234.223:42601` · `46.250.231.130:42604` (non-validators) |
+| snapshot peer | `109.123.234.223:43700` |

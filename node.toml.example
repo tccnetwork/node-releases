@@ -12,7 +12,7 @@ transport           = "libp2p"
 # snapshot instead of replaying the whole chain — and no genesis file is needed.
 # It is also the recovery path: if this node ever falls further than
 # state_sync_lag_blocks behind, a restart re-syncs instead of sitting stuck.
-snapshot_peer         = "46.250.231.130:43604"
+snapshot_peer         = "109.123.234.223:43700"
 state_sync_lag_blocks = 1000
 
 # ── weak-subjectivity anchor ───────────────────────────────────────────────
@@ -27,13 +27,13 @@ state_sync_lag_blocks = 1000
 #
 # Verify it yourself before trusting this file — ask two independent sources and
 # see that they agree:
-#   printf 'blockhash 69120\n' | nc 109.123.234.223 43601
-#   curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' #     -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[69120]}'
+#   printf 'blockhash 1089000\n' | nc 109.123.234.223 43700
+#   curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' #     -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1089000]}'
 #
-# Confirmed 2026-08-05 against vps2 and vps3 independently.
+# Confirmed 2026-12-01 against node2, val4 and node1 (three hosts) and rpc2/rpc3.
 [checkpoint]
-height     = 69120
-block_hash = "d4208b57f24be7a83ec8327e290ee0f5483f0a399dede67bc2d42061c9e3fb7e"
+height     = 1089000
+block_hash = "f2ec4e471396e65d59895a43e1bce89602a9b7372102f9b0fef5c9ea918cb36d"
 
 [node]
 # SECRET. Generate ON THIS SERVER with:  tcc-keygen node-key-seed --staking-seed "<secret phrase>"

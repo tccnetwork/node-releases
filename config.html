@@ -104,7 +104,7 @@
 // the older it gets, the longer a new node replays (≈256 blocks/min), and a value
 // nobody refreshes is the value everybody copies. Snapshots exist every 8640 blocks,
 // so the newest usable anchor is the highest multiple of that below the tip.
-const RPC = 'https://rpc2.tcc-coin.com/rpc';
+const RPC = 'https://rpc2.pitoall.com/rpc';
 const SNAP_EVERY = 8640;
 const $ = id => document.getElementById(id);
 let anchor = null, role = 'follower';
@@ -151,7 +151,7 @@ transport           = "libp2p"
 # genesis. With this set you do not need a genesis file. It is also the recovery
 # path — a node that falls further than state_sync_lag_blocks behind re-syncs on
 # restart instead of sitting stuck.
-snapshot_peer         = "46.250.231.130:43604"
+snapshot_peer         = "109.123.234.223:43700"
 state_sync_lag_blocks = 1000
 
 ${anchorBlock}
@@ -172,9 +172,9 @@ peers = [
 `;
 
   $('verify').textContent = anchor
-    ? `printf 'blockhash ${anchor.height}\\n' | nc -w3 109.123.234.223 43601
+    ? `printf 'blockhash ${anchor.height}\\n' | nc -w3 109.123.234.223 43700
 
-curl -s -X POST https://rpc2.tcc-coin.com/rpc -H 'content-type: application/json' \\
+curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' \\
   -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[${anchor.height}]}'
 
 # both must return
