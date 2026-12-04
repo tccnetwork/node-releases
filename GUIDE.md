@@ -79,6 +79,8 @@ EOF
 
 Run `wsl --shutdown` in PowerShell, reopen Ubuntu, and follow this guide from section 1
 unchanged.
+The installer recognises WSL: if systemd is not running it stops and prints the exact fix,
+and at the end it prints the WSL-specific networking steps below.
 
 **Four things that will bite you, in the order they usually do:**
 
@@ -88,7 +90,29 @@ order of magnitude slower for the many small synchronous writes RocksDB makes; a
 on `/mnt/c` falls behind the chain and never catches up.
 
 **Inbound `42600/tcp` does not reach WSL on its own.** WSL2 sits behind NAT, so peers
-dialling you hit Windows and stop there. Forward it, replacing the address with what
+dialling you hit Windows and stop there.
+
+*Windows 11 (22H2 or newer) — preferred:* mirrored networking gives WSL the Windows
+addresses, so there is nothing to forward and nothing that breaks on reboot. In
+`%USERPROFILE%\.wslconfig`:
+
+```ini
+[wsl2]
+networkingMode=mirrored
+```
+
+then `wsl --shutdown`, and allow the port in PowerShell as Administrator:
+
+```powershell
+New-NetFirewallRule -DisplayName "TCC node p2p" -Direction Inbound `
+      -LocalPort 42600 -Protocol TCP -Action Allow
+```
+
+If peers still cannot reach you, the Hyper-V firewall in front of WSL is blocking it as well;
+allow it there too (`New-NetFirewallHyperVRule`, see Microsoft's "Mirrored mode networking"
+page). Also forward 42600/tcp on your home router to this PC.
+
+*Windows 10 / older Windows 11:* forward it, replacing the address with what
 `ip -4 addr show eth0` prints inside WSL:
 
 ```powershell
@@ -106,6 +130,14 @@ nothing and, as a validator, gets jailed.
 follower that is merely annoying. For a validator it is disqualifying: see *Three rules
 that end a validator*. Set the Ubuntu distro to start via Task Scheduler at boot, or do
 not validate from this machine.
+
+**Sleep and Windows Update stop the node.** A PC that sleeps after 30 minutes, or that
+Windows Update restarts at night, takes the node down with it — and WSL does not come back
+until someone opens it (above). Set Power → Sleep to *Never* and use *Active hours* /
+*Pause updates* so restarts happen when you choose.
+
+**The disk lives on `C:`.** WSL keeps Ubuntu's disk as a growing file on `C:`; the installer
+wants 100 GB free *inside* WSL, so `C:` needs that much free too.
 
 **Give it memory explicitly.** WSL2 claims up to half the host RAM and returns it
 reluctantly. In `%USERPROFILE%\.wslconfig`:

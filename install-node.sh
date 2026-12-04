@@ -39,6 +39,18 @@ say() { printf '  %-34s %s\n' "$1" "$2"; }
 [ "$(id -u)" = 0 ] || die "run as root (sudo bash $0)"
 [ "$(uname -m)" = "x86_64" ] || die "this build is x86_64 only (you are on $(uname -m))"
 command -v systemctl >/dev/null || die "systemd required"
+# WSL2 (Windows): the systemctl binary exists even when systemd is not running, and the
+# install then fails at `systemctl enable` with a confusing bus error. Say what to do instead.
+IS_WSL=0; grep -qiE 'microsoft|wsl' /proc/sys/kernel/osrelease 2>/dev/null && IS_WSL=1
+if [ ! -d /run/systemd/system ]; then
+  if [ "$IS_WSL" = 1 ]; then
+    die "WSL without systemd. In Ubuntu: printf '[boot]\nsystemd=true\n' | sudo tee /etc/wsl.conf ; then in PowerShell: wsl --shutdown ; reopen Ubuntu and run this again (GUIDE.md, 'Windows: run it under WSL2')"
+  fi
+  die "systemd is not running on this machine (PID 1 is $(ps -o comm= -p 1 2>/dev/null || echo unknown))"
+fi
+if [ "$IS_WSL" = 1 ]; then
+  case "$(pwd)" in /mnt/[a-z]/*) echo "  ⚠ you are in a Windows folder ($(pwd)); the node itself installs under $PREFIX on the Linux disk, which is what it needs" ;; esac
+fi
 command -v ssh-keygen >/dev/null || die "ssh-keygen required to check the release signature (apt install openssh-client)"
 case "$SIGNER" in *"PUBKEY"*|"tcc-release ") die "this installer has no signing key baked in — download the published one" ;; esac
 
@@ -169,6 +181,14 @@ say "network height" "${REMOTE:-unreachable (try again later)}"
 
 echo
 echo "Next:"
+if [ "$IS_WSL" = 1 ]; then
+  echo "  · WSL2: inbound 42600/tcp does not reach WSL by itself. Windows 11: put"
+  echo "      [wsl2]"
+  echo "      networkingMode=mirrored"
+  echo "    in %USERPROFILE%\\.wslconfig (then wsl --shutdown) and allow 42600/tcp in Windows Firewall;"
+  echo "    older Windows: netsh portproxy, re-run after every reboot (GUIDE.md, WSL2 section)"
+  echo "  · WSL2: turn off Sleep, and start Ubuntu at boot (Task Scheduler) - nothing runs until it is open"
+fi
 echo "  · open port 42600/tcp inbound — peers must be able to dial you back"
 echo "  · leave the RPC on 127.0.0.1; it has no authentication"
 echo "  · upgrade later with:  sudo bash install-node.sh --upgrade"
