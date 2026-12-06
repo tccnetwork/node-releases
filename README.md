@@ -9,6 +9,9 @@ less install-node.sh          # read it — it runs as root
 sudo bash install-node.sh
 ```
 
+It also installs `tcc-node-status` and a local dashboard (http://localhost:8090 through
+an SSH tunnel; see the guide).
+
 That installs a **follower**: it verifies every block and serves your own RPC, signs
 nothing, and cannot be slashed. Becoming a validator is a separate, deliberate step.
 

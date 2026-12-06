@@ -327,6 +327,26 @@ curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json'
 
 A gap of 1–2 blocks is normal. A gap that grows is not — see *Troubleshooting*.
 
+### Dashboard and status check
+
+The installer also sets up two tools:
+
+- **`sudo tcc-node-status`**: a one-screen check in the terminal (running? in sync?
+  peers, memory, disk, version, errors in the last hour). `--watch` refreshes every 10 s.
+- **The dashboard**: a web page with your node's status and uptime record, the rules of
+  TCC validation, and the validator application form. It listens on **127.0.0.1:8090
+  only**, because the node RPC behind it has no login. Open it:
+  - on the server itself, or in Windows with WSL2: <http://localhost:8090>
+  - from your computer to a VPS: run `ssh -L 8090:127.0.0.1:8090 <user>@<server-ip>`,
+    keep that window open, then browse <http://localhost:8090>.
+
+  **Never open port 8090 to the internet.** The dashboard never asks for a private key or
+  recovery phrase; anyone who asks for yours is not TCC.
+
+The dashboard records uptime every minute from the day it is installed. TCC reads that
+record (it is included in the application) before admitting a validator, so install
+early and keep the node running.
+
 ---
 
 ### Why the seeds are not validators
@@ -385,6 +405,9 @@ sit hot on the box 24/7, and there is no rotation path: one compromised server a
 everything is gone at once.
 
 ### What to send the network operators
+
+The dashboard's **Become a validator** tab fills all of this in for you, adds your
+uptime record, and produces the file to send.
 
 1. **owner address** — the cold wallet that will sign the registration
 2. **payout address** — where rewards land (may equal owner)

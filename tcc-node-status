@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# tcc-node-status — one-screen health check for a TCC node (chain 91338).
+#
+#   tcc-node-status            # once
+#   tcc-node-status --watch    # refresh every 10 s (Ctrl-C to stop)
+#
+# Read-only: it asks your node's local RPC (127.0.0.1) and the public RPC for the
+# network height. It opens no port, changes nothing, and never prints your key.
+# Run it with sudo to see everything (the config and the journal are root-only).
+set -uo pipefail
+
+SVC="${TCC_SVC:-tcc-node}"
+PREFIX="${TCC_PREFIX:-/opt/tcc}"
+REPO="tccnetwork/node-releases"
+PUBLIC_RPC="https://rpc2.pitoall.com/rpc https://rpc3.pitoall.com/rpc"
+RPC="${TCC_RPC:-}"
+
+if [ "${1:-}" = "--watch" ]; then
+  while :; do out=$("$0" --once 2>&1); clear; echo "$out"; echo; echo "  refreshing every 10 s — Ctrl-C to stop"; sleep 10; done
+fi
+case "${1:-}" in -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'; else G= Y= R= B= D= N=; fi
+row() { printf '  %-18s %s\n' "$1" "$2"; }
+num() { printf "%'d" "$1" 2>/dev/null || echo "$1"; }
+ask() { printf '%s\n' "$1" | timeout 5 nc -w3 "${RPC%:*}" "${RPC##*:}" 2>/dev/null | head -c 4000; }
+field() { awk -v k="$2" '{for(i=1;i<NF;i++) if($i==k){print $(i+1); exit}}' <<<"$1"; }
+
+# The RPC address the node really listens on (node.toml is root-only; fall back to the default).
+if [ -z "$RPC" ]; then
+  RPC=$(grep -E '^\s*rpc\s*=' "$PREFIX/node.toml" 2>/dev/null | head -1 | grep -oE '[0-9.]+:[0-9]+' || true)
+  RPC="${RPC:-127.0.0.1:43600}"
+fi
+P2P=$(grep -E '^\s*listen\s*=' "$PREFIX/node.toml" 2>/dev/null | head -1 | grep -oE ':[0-9]+"' | tr -dc '0-9')
+P2P="${P2P:-42600}"
+
+PROBLEMS=0; WARN=0
+bad()  { PROBLEMS=$((PROBLEMS+1)); }
+warn() { WARN=$((WARN+1)); }
+
+echo
+echo "${B}TCC node status${N}  ${D}$(date '+%Y-%m-%d %H:%M:%S %Z') · $(hostname)${N}"
+echo
+
+# ── service ─────────────────────────────────────────────────────────────────
+ACTIVE=$(systemctl is-active "$SVC" 2>/dev/null || true)
+if [ "$ACTIVE" = active ]; then
+  SINCE=$(systemctl show -p ActiveEnterTimestamp --value "$SVC" 2>/dev/null)
+  RESTARTS=$(systemctl show -p NRestarts --value "$SVC" 2>/dev/null)
+  UP=""; if [ -n "$SINCE" ]; then s=$(( $(date +%s) - $(date -d "$SINCE" +%s 2>/dev/null || date +%s) ));
+    UP=$(printf '%dd %dh %dm' $((s/86400)) $((s%86400/3600)) $((s%3600/60))); fi
+  row "service" "${G}running${N} ${D}(up $UP)${N}"
+  if [ "${RESTARTS:-0}" -gt 0 ] 2>/dev/null; then row "" "${Y}restarted $RESTARTS time(s) by systemd since boot${N}"; warn; fi
+else
+  row "service" "${R}${ACTIVE:-not installed}${N}  → sudo systemctl start $SVC ; journalctl -u $SVC -n 50"
+  bad
+fi
+
+# ── chain ──────────────────────────────────────────────────────────────────
+ST=$(ask status)
+if [ -z "$ST" ]; then
+  row "local RPC" "${R}no answer on $RPC${N} (still starting? first sync can take a while)"
+  bad
+else
+  FIN=$(field "$ST" finalized); HEAD=$(field "$ST" head); BEHIND=$(field "$ST" behind); CHAIN=$(field "$ST" chain_id)
+  NET=""
+  for u in $PUBLIC_RPC; do
+    NET=$(curl -s -m 8 -X POST "$u" -H 'content-type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getChainTip","params":[]}' 2>/dev/null \
+      | grep -o '"finalized_height":[0-9]*' | cut -d: -f2)
+    [ -n "$NET" ] && break
+  done
+  [ "$CHAIN" = 91338 ] || { row "chain id" "${R}$CHAIN (expected 91338)${N}"; bad; }
+  row "your height" "$(num "${FIN:-0}") finalized · head $(num "${HEAD:-0}")"
+  if [ -n "$NET" ]; then
+    GAP=$(( NET - ${FIN:-0} ))
+    row "network height" "$(num "$NET")"
+    if   [ "$GAP" -le 3 ];   then row "sync" "${G}in sync${N} ${D}(gap $GAP)${N}"
+    elif [ "$GAP" -le 100 ]; then row "sync" "${Y}catching up — $(num $GAP) blocks behind${N}"; warn
+    else
+      # replay speed on a small VPS is ~256 blocks/min (GUIDE.md); give a rough ETA
+      row "sync" "${Y}catching up — $(num $GAP) blocks behind (~$(( GAP/256/60 ))h $(( GAP/256%60 ))m at ~256 blocks/min)${N}"; warn
+    fi
+  else
+    row "network height" "${D}public RPC unreachable — peers report you are ${BEHIND:-?} behind${N}"
+  fi
+  # A node whose height does not move while the network does is stuck, not slow.
+  H1=${FIN:-0}; sleep 12; H2=$(field "$(ask status)" finalized)
+  if [ -n "$H2" ] && [ "$H2" -gt "$H1" ]; then row "progress" "${G}+$(( H2-H1 )) blocks in 12 s${N}"
+  elif [ -n "$NET" ] && [ "${GAP:-0}" -gt 3 ]; then row "progress" "${R}height did not move in 12 s while behind — stuck?${N} journalctl -u $SVC -n 100"; bad
+  else row "progress" "${D}no new block in 12 s (blocks are ~10 s apart; run again)${N}"; fi
+fi
+
+# ── peers ──────────────────────────────────────────────────────────────────
+PE=$(ask peers)
+if [ -n "$PE" ]; then
+  CONN=$(grep -o '|connected|' <<<"$PE" | wc -l)
+  if [ "$CONN" -ge 2 ]; then row "peers" "${G}$CONN connected${N}"
+  elif [ "$CONN" -eq 1 ]; then row "peers" "${Y}1 connected — fragile${N}"; warn
+  else row "peers" "${R}0 connected${N} — check outbound $P2P/tcp and the peers list in $PREFIX/node.toml"; bad; fi
+fi
+if command -v ss >/dev/null; then
+  if ss -ltn 2>/dev/null | grep -q ":$P2P "; then row "p2p port" "listening on $P2P ${D}(open it inbound in your firewall so peers can dial you)${N}"
+  else row "p2p port" "${Y}not listening on $P2P${N}"; warn; fi
+  if ss -ltn 2>/dev/null | grep -E ":${RPC##*:} " | grep -qvE '127\.0\.0\.1|\[::1\]'; then
+    row "RPC exposure" "${R}RPC listens beyond 127.0.0.1 — it has no authentication; set rpc = \"127.0.0.1:43600\"${N}"; bad
+  fi
+fi
+
+# ── role ───────────────────────────────────────────────────────────────────
+KC=$(ask keycheck)
+case "$KC" in
+  "") ;;
+  observer*|*"NOT in the active set"*) row "role" "follower ${D}(verifies blocks, signs nothing)${N}" ;;
+  *"match true"*)  row "role" "${G}validator — key matches the registration${N}" ;;
+  *"match false"*) row "role" "${R}validator KEY MISMATCH — this node cannot vote; see GUIDE.md before restarting${N}"; bad ;;
+  *) row "role" "$KC" ;;
+esac
+
+# ── machine ────────────────────────────────────────────────────────────────
+MEM=$(systemctl show -p MemoryCurrent --value "$SVC" 2>/dev/null)
+case "$MEM" in ''|'[not set]'|infinity) MEM=$(ps -o rss= -p "$(pgrep -f "$PREFIX/tcc-node4" | head -1)" 2>/dev/null | awk '{if($1) print $1*1024}') ;; esac
+TOTAL=$(free -b 2>/dev/null | awk '/^Mem:/{print $2}')
+[ -n "$MEM" ] && [ -n "$TOTAL" ] && row "node memory" "$(( MEM/1048576 )) MB of $(( TOTAL/1048576 )) MB"
+DF=$(df -B1 --output=avail,size "$PREFIX/data" 2>/dev/null | tail -1)
+if [ -n "$DF" ]; then
+  AV=$(awk '{print $1}' <<<"$DF"); SZ=$(awk '{print $2}' <<<"$DF")
+  PCT=$(( AV*100/SZ ))
+  if [ "$AV" -lt $((20*1024*1024*1024)) ]; then row "disk free" "${R}$(( AV/1073741824 )) GB (${PCT}%) — a full disk corrupts the database${N}"; bad
+  elif [ "$AV" -lt $((50*1024*1024*1024)) ]; then row "disk free" "${Y}$(( AV/1073741824 )) GB (${PCT}%)${N}"; warn
+  else row "disk free" "$(( AV/1073741824 )) GB (${PCT}%)"; fi
+fi
+
+# ── software ───────────────────────────────────────────────────────────────
+if [ -r "$PREFIX/tcc-node4" ]; then
+  MINE=$(sha256sum "$PREFIX/tcc-node4" | cut -c1-64)
+  LATEST=$(curl -fsSL -m 10 "https://github.com/$REPO/releases/latest/download/tcc-node4.sha256" 2>/dev/null | cut -c1-64)
+  TAG=$(curl -fsSI -m 10 "https://github.com/$REPO/releases/latest" 2>/dev/null | grep -i '^location:' | grep -oE '[^/]+$' | tr -d '\r')
+  if [ -z "$LATEST" ]; then row "version" "${D}could not reach GitHub to compare${N}"
+  elif [ "$MINE" = "$LATEST" ]; then row "version" "${G}latest${N} ${D}(${TAG:-release})${N}"
+  else row "version" "${Y}update available (${TAG:-new release})${N} → sudo bash install-node.sh --upgrade"; warn; fi
+fi
+
+# ── recent log ─────────────────────────────────────────────────────────────
+if [ "$(id -u)" = 0 ] || id -nG 2>/dev/null | grep -qwE 'systemd-journal|adm'; then
+  ERRS=$(journalctl -u "$SVC" --since "-1h" --no-pager -q 2>/dev/null | grep -ciE 'panic|error|fatal' || true)
+  if [ "${ERRS:-0}" -gt 0 ]; then row "log (last hour)" "${Y}$ERRS error line(s)${N} → journalctl -u $SVC --since -1h | grep -iE 'panic|error'"; warn
+  else row "log (last hour)" "no errors"; fi
+else
+  row "log" "${D}run with sudo to scan the journal${N}"
+fi
+
+echo
+if   [ "$PROBLEMS" -gt 0 ]; then echo "  ${R}${B}✖ needs attention${N} — see the red lines above"
+elif [ "$WARN" -gt 0 ];     then echo "  ${Y}${B}● working, with warnings${N}"
+else                             echo "  ${G}${B}✔ healthy${N}"; fi
+echo "  ${D}network-wide view: https://tccnetwork.github.io/node-releases/status.html${N}"
+if systemctl is-active --quiet tcc-dashboard 2>/dev/null; then echo "  ${D}dashboard: http://localhost:8090 on this machine (from your computer: ssh -L 8090:127.0.0.1:8090 <user>@<server>)${N}"; fi
+echo
+[ "$PROBLEMS" -eq 0 ]

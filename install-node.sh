@@ -86,9 +86,788 @@ ssh-keygen -Y verify -f "$TMP/allowed_signers" -I tcc-release -n tcc-release -s 
   || die "SIGNATURE INVALID — this binary was not signed by the TCC release key. Do not run it."
 say "signature" "OK (tcc-release)"
 
+# ── tools installed with the node ─────────────────────────────────────────
+# tcc-node-status : one-screen health check on the command line (read-only).
+# tcc-dashboard   : web dashboard on 127.0.0.1:8090 ONLY (status, rules, validator
+#                   application). Runs as the unprivileged `tcc` user and never asks for
+#                   a private key. The only thing it can make root do is restart tcc-node,
+#                   through the tcc-node-restart.path unit below, after it has written a
+#                   staking_address the chain already knows.
+# Both are written out of this file (sources: tcc-node-status / tcc-dashboard in the
+# repo; embed-tools.py copies them in), so reading this installer reads them too.
+install_tools() {
+  cat > /usr/local/bin/tcc-node-status <<'TCC_STATUS_EOF'
+#!/usr/bin/env bash
+# tcc-node-status — one-screen health check for a TCC node (chain 91338).
+#
+#   tcc-node-status            # once
+#   tcc-node-status --watch    # refresh every 10 s (Ctrl-C to stop)
+#
+# Read-only: it asks your node's local RPC (127.0.0.1) and the public RPC for the
+# network height. It opens no port, changes nothing, and never prints your key.
+# Run it with sudo to see everything (the config and the journal are root-only).
+set -uo pipefail
+
+SVC="${TCC_SVC:-tcc-node}"
+PREFIX="${TCC_PREFIX:-/opt/tcc}"
+REPO="tccnetwork/node-releases"
+PUBLIC_RPC="https://rpc2.pitoall.com/rpc https://rpc3.pitoall.com/rpc"
+RPC="${TCC_RPC:-}"
+
+if [ "${1:-}" = "--watch" ]; then
+  while :; do out=$("$0" --once 2>&1); clear; echo "$out"; echo; echo "  refreshing every 10 s — Ctrl-C to stop"; sleep 10; done
+fi
+case "${1:-}" in -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+
+if [ -t 1 ]; then G=$'\e[32m'; Y=$'\e[33m'; R=$'\e[31m'; B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'; else G= Y= R= B= D= N=; fi
+row() { printf '  %-18s %s\n' "$1" "$2"; }
+num() { printf "%'d" "$1" 2>/dev/null || echo "$1"; }
+ask() { printf '%s\n' "$1" | timeout 5 nc -w3 "${RPC%:*}" "${RPC##*:}" 2>/dev/null | head -c 4000; }
+field() { awk -v k="$2" '{for(i=1;i<NF;i++) if($i==k){print $(i+1); exit}}' <<<"$1"; }
+
+# The RPC address the node really listens on (node.toml is root-only; fall back to the default).
+if [ -z "$RPC" ]; then
+  RPC=$(grep -E '^\s*rpc\s*=' "$PREFIX/node.toml" 2>/dev/null | head -1 | grep -oE '[0-9.]+:[0-9]+' || true)
+  RPC="${RPC:-127.0.0.1:43600}"
+fi
+P2P=$(grep -E '^\s*listen\s*=' "$PREFIX/node.toml" 2>/dev/null | head -1 | grep -oE ':[0-9]+"' | tr -dc '0-9')
+P2P="${P2P:-42600}"
+
+PROBLEMS=0; WARN=0
+bad()  { PROBLEMS=$((PROBLEMS+1)); }
+warn() { WARN=$((WARN+1)); }
+
+echo
+echo "${B}TCC node status${N}  ${D}$(date '+%Y-%m-%d %H:%M:%S %Z') · $(hostname)${N}"
+echo
+
+# ── service ─────────────────────────────────────────────────────────────────
+ACTIVE=$(systemctl is-active "$SVC" 2>/dev/null || true)
+if [ "$ACTIVE" = active ]; then
+  SINCE=$(systemctl show -p ActiveEnterTimestamp --value "$SVC" 2>/dev/null)
+  RESTARTS=$(systemctl show -p NRestarts --value "$SVC" 2>/dev/null)
+  UP=""; if [ -n "$SINCE" ]; then s=$(( $(date +%s) - $(date -d "$SINCE" +%s 2>/dev/null || date +%s) ));
+    UP=$(printf '%dd %dh %dm' $((s/86400)) $((s%86400/3600)) $((s%3600/60))); fi
+  row "service" "${G}running${N} ${D}(up $UP)${N}"
+  if [ "${RESTARTS:-0}" -gt 0 ] 2>/dev/null; then row "" "${Y}restarted $RESTARTS time(s) by systemd since boot${N}"; warn; fi
+else
+  row "service" "${R}${ACTIVE:-not installed}${N}  → sudo systemctl start $SVC ; journalctl -u $SVC -n 50"
+  bad
+fi
+
+# ── chain ──────────────────────────────────────────────────────────────────
+ST=$(ask status)
+if [ -z "$ST" ]; then
+  row "local RPC" "${R}no answer on $RPC${N} (still starting? first sync can take a while)"
+  bad
+else
+  FIN=$(field "$ST" finalized); HEAD=$(field "$ST" head); BEHIND=$(field "$ST" behind); CHAIN=$(field "$ST" chain_id)
+  NET=""
+  for u in $PUBLIC_RPC; do
+    NET=$(curl -s -m 8 -X POST "$u" -H 'content-type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getChainTip","params":[]}' 2>/dev/null \
+      | grep -o '"finalized_height":[0-9]*' | cut -d: -f2)
+    [ -n "$NET" ] && break
+  done
+  [ "$CHAIN" = 91338 ] || { row "chain id" "${R}$CHAIN (expected 91338)${N}"; bad; }
+  row "your height" "$(num "${FIN:-0}") finalized · head $(num "${HEAD:-0}")"
+  if [ -n "$NET" ]; then
+    GAP=$(( NET - ${FIN:-0} ))
+    row "network height" "$(num "$NET")"
+    if   [ "$GAP" -le 3 ];   then row "sync" "${G}in sync${N} ${D}(gap $GAP)${N}"
+    elif [ "$GAP" -le 100 ]; then row "sync" "${Y}catching up — $(num $GAP) blocks behind${N}"; warn
+    else
+      # replay speed on a small VPS is ~256 blocks/min (GUIDE.md); give a rough ETA
+      row "sync" "${Y}catching up — $(num $GAP) blocks behind (~$(( GAP/256/60 ))h $(( GAP/256%60 ))m at ~256 blocks/min)${N}"; warn
+    fi
+  else
+    row "network height" "${D}public RPC unreachable — peers report you are ${BEHIND:-?} behind${N}"
+  fi
+  # A node whose height does not move while the network does is stuck, not slow.
+  H1=${FIN:-0}; sleep 12; H2=$(field "$(ask status)" finalized)
+  if [ -n "$H2" ] && [ "$H2" -gt "$H1" ]; then row "progress" "${G}+$(( H2-H1 )) blocks in 12 s${N}"
+  elif [ -n "$NET" ] && [ "${GAP:-0}" -gt 3 ]; then row "progress" "${R}height did not move in 12 s while behind — stuck?${N} journalctl -u $SVC -n 100"; bad
+  else row "progress" "${D}no new block in 12 s (blocks are ~10 s apart; run again)${N}"; fi
+fi
+
+# ── peers ──────────────────────────────────────────────────────────────────
+PE=$(ask peers)
+if [ -n "$PE" ]; then
+  CONN=$(grep -o '|connected|' <<<"$PE" | wc -l)
+  if [ "$CONN" -ge 2 ]; then row "peers" "${G}$CONN connected${N}"
+  elif [ "$CONN" -eq 1 ]; then row "peers" "${Y}1 connected — fragile${N}"; warn
+  else row "peers" "${R}0 connected${N} — check outbound $P2P/tcp and the peers list in $PREFIX/node.toml"; bad; fi
+fi
+if command -v ss >/dev/null; then
+  if ss -ltn 2>/dev/null | grep -q ":$P2P "; then row "p2p port" "listening on $P2P ${D}(open it inbound in your firewall so peers can dial you)${N}"
+  else row "p2p port" "${Y}not listening on $P2P${N}"; warn; fi
+  if ss -ltn 2>/dev/null | grep -E ":${RPC##*:} " | grep -qvE '127\.0\.0\.1|\[::1\]'; then
+    row "RPC exposure" "${R}RPC listens beyond 127.0.0.1 — it has no authentication; set rpc = \"127.0.0.1:43600\"${N}"; bad
+  fi
+fi
+
+# ── role ───────────────────────────────────────────────────────────────────
+KC=$(ask keycheck)
+case "$KC" in
+  "") ;;
+  observer*|*"NOT in the active set"*) row "role" "follower ${D}(verifies blocks, signs nothing)${N}" ;;
+  *"match true"*)  row "role" "${G}validator — key matches the registration${N}" ;;
+  *"match false"*) row "role" "${R}validator KEY MISMATCH — this node cannot vote; see GUIDE.md before restarting${N}"; bad ;;
+  *) row "role" "$KC" ;;
+esac
+
+# ── machine ────────────────────────────────────────────────────────────────
+MEM=$(systemctl show -p MemoryCurrent --value "$SVC" 2>/dev/null)
+case "$MEM" in ''|'[not set]'|infinity) MEM=$(ps -o rss= -p "$(pgrep -f "$PREFIX/tcc-node4" | head -1)" 2>/dev/null | awk '{if($1) print $1*1024}') ;; esac
+TOTAL=$(free -b 2>/dev/null | awk '/^Mem:/{print $2}')
+[ -n "$MEM" ] && [ -n "$TOTAL" ] && row "node memory" "$(( MEM/1048576 )) MB of $(( TOTAL/1048576 )) MB"
+DF=$(df -B1 --output=avail,size "$PREFIX/data" 2>/dev/null | tail -1)
+if [ -n "$DF" ]; then
+  AV=$(awk '{print $1}' <<<"$DF"); SZ=$(awk '{print $2}' <<<"$DF")
+  PCT=$(( AV*100/SZ ))
+  if [ "$AV" -lt $((20*1024*1024*1024)) ]; then row "disk free" "${R}$(( AV/1073741824 )) GB (${PCT}%) — a full disk corrupts the database${N}"; bad
+  elif [ "$AV" -lt $((50*1024*1024*1024)) ]; then row "disk free" "${Y}$(( AV/1073741824 )) GB (${PCT}%)${N}"; warn
+  else row "disk free" "$(( AV/1073741824 )) GB (${PCT}%)"; fi
+fi
+
+# ── software ───────────────────────────────────────────────────────────────
+if [ -r "$PREFIX/tcc-node4" ]; then
+  MINE=$(sha256sum "$PREFIX/tcc-node4" | cut -c1-64)
+  LATEST=$(curl -fsSL -m 10 "https://github.com/$REPO/releases/latest/download/tcc-node4.sha256" 2>/dev/null | cut -c1-64)
+  TAG=$(curl -fsSI -m 10 "https://github.com/$REPO/releases/latest" 2>/dev/null | grep -i '^location:' | grep -oE '[^/]+$' | tr -d '\r')
+  if [ -z "$LATEST" ]; then row "version" "${D}could not reach GitHub to compare${N}"
+  elif [ "$MINE" = "$LATEST" ]; then row "version" "${G}latest${N} ${D}(${TAG:-release})${N}"
+  else row "version" "${Y}update available (${TAG:-new release})${N} → sudo bash install-node.sh --upgrade"; warn; fi
+fi
+
+# ── recent log ─────────────────────────────────────────────────────────────
+if [ "$(id -u)" = 0 ] || id -nG 2>/dev/null | grep -qwE 'systemd-journal|adm'; then
+  ERRS=$(journalctl -u "$SVC" --since "-1h" --no-pager -q 2>/dev/null | grep -ciE 'panic|error|fatal' || true)
+  if [ "${ERRS:-0}" -gt 0 ]; then row "log (last hour)" "${Y}$ERRS error line(s)${N} → journalctl -u $SVC --since -1h | grep -iE 'panic|error'"; warn
+  else row "log (last hour)" "no errors"; fi
+else
+  row "log" "${D}run with sudo to scan the journal${N}"
+fi
+
+echo
+if   [ "$PROBLEMS" -gt 0 ]; then echo "  ${R}${B}✖ needs attention${N} — see the red lines above"
+elif [ "$WARN" -gt 0 ];     then echo "  ${Y}${B}● working, with warnings${N}"
+else                             echo "  ${G}${B}✔ healthy${N}"; fi
+echo "  ${D}network-wide view: https://tccnetwork.github.io/node-releases/status.html${N}"
+if systemctl is-active --quiet tcc-dashboard 2>/dev/null; then echo "  ${D}dashboard: http://localhost:8090 on this machine (from your computer: ssh -L 8090:127.0.0.1:8090 <user>@<server>)${N}"; fi
+echo
+[ "$PROBLEMS" -eq 0 ]
+TCC_STATUS_EOF
+  chmod 755 /usr/local/bin/tcc-node-status
+
+  if ! command -v python3 >/dev/null && command -v apt-get >/dev/null; then
+    apt-get install -y -qq python3 >/dev/null 2>&1 || true
+  fi
+  if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))' 2>/dev/null; then
+    echo "  ⚠ python3 3.7+ not found — the web dashboard is skipped (tcc-node-status still works)"; return 0
+  fi
+  cat > /usr/local/bin/tcc-dashboard <<'TCC_DASHBOARD_EOF'
+#!/usr/bin/env python3
+"""TCC node dashboard (chain 91338) - installed with the node by install-node.sh.
+
+Listens on 127.0.0.1:8090 ONLY. The node RPC behind it has no authentication, so the
+dashboard is never exposed: open it on the machine itself, or from your computer through
+an SSH tunnel:   ssh -L 8090:127.0.0.1:8090 <you>@<server>   then http://localhost:8090
+
+What it does:
+  * Status  - is the node running, in sync, connected; memory, disk, version, uptime.
+  * Rules   - how TCC validation works, what earns, and what ends a validator.
+  * Validator - prepare the application TCC needs (owner + payout wallet, node name/IP,
+    this node's consensus PUBLIC key, uptime record). No private key is ever asked for,
+    stored or shown: the owner wallet stays in the customer's own wallet app.
+    After TCC approves and the registration is on chain, it points the node at the
+    stake (staking_address) and verifies the key with `keycheck`.
+
+Python 3 standard library only. Runs as the unprivileged `tcc` user.
+"""
+import http.server, json, os, re, secrets, shutil, socket, subprocess, threading, time, urllib.request
+
+PREFIX = os.environ.get("TCC_PREFIX", "/opt/tcc")
+SVC = os.environ.get("TCC_SVC", "tcc-node")
+LISTEN = ("127.0.0.1", int(os.environ.get("TCC_DASH_PORT", "8090")))
+STATE_DIR = os.environ.get("TCC_DASH_DIR", PREFIX + "/dashboard")
+CONF = PREFIX + "/node.toml"
+APP_FILE = STATE_DIR + "/application.json"
+UPTIME_FILE = STATE_DIR + "/uptime.log"
+RESTART_REQ = STATE_DIR + "/restart-request"
+REPO = "tccnetwork/node-releases"
+PUBLIC_RPC = ["https://rpc2.pitoall.com/rpc", "https://rpc3.pitoall.com/rpc"]
+SUPPORT = "help.tcc.network@gmail.com"
+HEX64 = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
+
+os.makedirs(STATE_DIR, exist_ok=True)
+# Cloudflare refuses the default Python-urllib agent.
+_op = urllib.request.build_opener(); _op.addheaders = [("User-Agent", "tcc-dashboard/1")]; urllib.request.install_opener(_op)
+
+
+# ---------------------------------------------------------------- node access
+def conf_value(key):
+    try:
+        for line in open(CONF):
+            m = re.match(r'\s*%s\s*=\s*"([^"]*)"' % re.escape(key), line)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return None
+
+
+def rpc_addr():
+    v = os.environ.get("TCC_RPC") or conf_value("rpc") or "127.0.0.1:43600"
+    h, p = v.rsplit(":", 1)
+    return h, int(p)
+
+
+def ask(cmd, timeout=4):
+    try:
+        with socket.create_connection(rpc_addr(), timeout=timeout) as s:
+            s.sendall((cmd + "\n").encode())
+            s.settimeout(timeout)
+            buf = b""
+            while len(buf) < 64000:
+                chunk = s.recv(8192)
+                if not chunk:
+                    break
+                buf += chunk
+                if buf.endswith(b"\n"):
+                    break
+            return buf.decode(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def fields(line):
+    t = line.split()
+    return {t[i]: t[i + 1] for i in range(0, len(t) - 1)}
+
+
+def sh(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=10).stdout.strip()
+    except Exception:
+        return ""
+
+
+_cache = {}
+
+
+def cached(key, ttl, fn):
+    now = time.time()
+    hit = _cache.get(key)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    val = fn()
+    _cache[key] = (now, val)
+    return val
+
+
+def network_height():
+    for u in PUBLIC_RPC:
+        try:
+            req = urllib.request.Request(u, data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tcc_getChainTip", "params": []}).encode(),
+                                         headers={"content-type": "application/json"})
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return int(json.load(r)["result"]["finalized_height"])
+        except Exception:
+            continue
+    return None
+
+
+def latest_release():
+    out = {"tag": None, "sha": None}
+    try:
+        with urllib.request.urlopen("https://github.com/%s/releases/latest/download/tcc-node4.sha256" % REPO, timeout=10) as r:
+            out["sha"] = r.read().decode()[:64]
+        with urllib.request.urlopen("https://github.com/%s/releases/latest" % REPO, timeout=10) as r:
+            out["tag"] = r.geturl().rstrip("/").rsplit("/", 1)[-1]
+    except Exception:
+        pass
+    return out
+
+
+def my_sha():
+    import hashlib
+    try:
+        h = hashlib.sha256()
+        with open(PREFIX + "/tcc-node4", "rb") as f:
+            for b in iter(lambda: f.read(1 << 20), b""):
+                h.update(b)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def public_ip():
+    for u in ("https://api.ipify.org", "https://ifconfig.me/ip"):
+        try:
+            with urllib.request.urlopen(u, timeout=6) as r:
+                ip = r.read().decode().strip()
+                if re.match(r"^[0-9a-fA-F:.]+$", ip):
+                    return ip
+        except Exception:
+            continue
+    return ""
+
+
+# ---------------------------------------------------------------- uptime record
+def sample_ok():
+    if sh("systemctl", "is-active", SVC) != "active":
+        return 0
+    st = fields(ask("status"))
+    m = fields(ask("metrics"))
+    try:
+        return 1 if int(st.get("behind", "999")) <= 3 and int(m.get("peer_count", "0")) > 0 else 0
+    except ValueError:
+        return 0
+
+
+def uptime_loop():
+    while True:
+        try:
+            with open(UPTIME_FILE, "a") as f:
+                f.write("%d %d\n" % (int(time.time()), sample_ok()))
+            # keep 30 days
+            if os.path.getsize(UPTIME_FILE) > 2_000_000:
+                lines = open(UPTIME_FILE).read().splitlines()[-43200:]
+                open(UPTIME_FILE, "w").write("\n".join(lines) + "\n")
+        except Exception:
+            pass
+        time.sleep(60)
+
+
+def uptime_summary():
+    now = time.time()
+    try:
+        rows = [tuple(map(int, l.split())) for l in open(UPTIME_FILE) if l.strip()]
+    except OSError:
+        rows = []
+    out = {"since": rows[0][0] if rows else None}
+    for label, secs in (("24h", 86400), ("7d", 7 * 86400), ("30d", 30 * 86400)):
+        sel = [ok for ts, ok in rows if ts >= now - secs]
+        # minutes never sampled (machine off) count as down
+        expected = min(secs, now - rows[0][0]) / 60 if rows else 0
+        out[label] = round(100.0 * sum(sel) / max(expected, len(sel), 1), 1) if rows else None
+    out["days_recorded"] = round((now - rows[0][0]) / 86400, 1) if rows else 0
+    # last 7 days, one cell per hour, for the strip on the Status tab
+    cells = []
+    for i in range(168, 0, -1):
+        a, b = now - i * 3600, now - (i - 1) * 3600
+        sel = [ok for ts, ok in rows if a <= ts < b]
+        cells.append(None if not sel else round(sum(sel) / len(sel), 2))
+    out["hours"] = cells
+    return out
+
+
+# ---------------------------------------------------------------- status
+def status():
+    s = {"service": sh("systemctl", "is-active", SVC) or "unknown"}
+    s["since"] = sh("systemctl", "show", "-p", "ActiveEnterTimestamp", "--value", SVC)
+    s["restarts"] = sh("systemctl", "show", "-p", "NRestarts", "--value", SVC)
+    st = fields(ask("status"))
+    s["chain_id"] = st.get("chain_id")
+    s["finalized"] = int(st["finalized"]) if st.get("finalized", "").isdigit() else None
+    s["head"] = int(st["head"]) if st.get("head", "").isdigit() else None
+    s["behind"] = int(st["behind"]) if st.get("behind", "").isdigit() else None
+    s["validators"] = st.get("validators")
+    s["network"] = cached("net", 10, network_height)
+    pe = ask("peers")
+    s["peers"] = pe.count("|connected|")
+    kc = ask("keycheck")
+    if not kc:
+        s["role"] = "unknown"
+    elif kc.startswith("observer") or "NOT in the active set" in kc:
+        s["role"] = "follower"
+    elif "match true" in kc:
+        s["role"] = "validator"
+    else:
+        s["role"] = "key-mismatch"
+    s["staking_address"] = conf_value("staking_address")
+    pk = fields(ask("pubkey").replace("\n", " "))
+    s["consensus_pubkey"] = pk.get("pubkey")
+    mem = sh("systemctl", "show", "-p", "MemoryCurrent", "--value", SVC)
+    s["mem_mb"] = int(mem) // 1048576 if mem.isdigit() else None
+    try:
+        s["mem_total_mb"] = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // 1048576
+    except Exception:
+        s["mem_total_mb"] = None
+    try:
+        du = shutil.disk_usage(PREFIX + "/data")
+        s["disk_free_gb"], s["disk_total_gb"] = du.free // 2**30, du.total // 2**30
+    except OSError:
+        s["disk_free_gb"] = s["disk_total_gb"] = None
+    rel = cached("rel", 3600, latest_release)
+    mine = cached("mysha", 300, my_sha)
+    s["version_latest"] = None if not rel["sha"] or not mine else (rel["sha"] == mine)
+    s["release_tag"] = rel["tag"]
+    s["uptime"] = uptime_summary()
+    s["checked"] = int(time.time())
+    return s
+
+
+# ---------------------------------------------------------------- application
+def load_app():
+    try:
+        return json.load(open(APP_FILE))
+    except Exception:
+        return {}
+
+
+def norm_addr(a):
+    a = (a or "").strip()
+    if not HEX64.match(a):
+        return None
+    a = a.lower()
+    return a[2:] if a.startswith("0x") else a
+
+
+def save_app(body):
+    app = load_app()
+    errors = []
+    for k in ("owner", "payout"):
+        v = norm_addr(body.get(k))
+        if v is None:
+            errors.append("%s: a TCC address is 64 hex characters (0x… optional)" % k)
+        else:
+            app[k] = v
+    name = (body.get("name") or "").strip()
+    if not (2 <= len(name) <= 40) or not re.match(r"^[\w .\-]+$", name):
+        errors.append("node name: 2-40 letters, digits, space, dot or dash")
+    else:
+        app["name"] = name
+    ip = (body.get("ip") or "").strip()
+    if ip and not re.match(r"^[0-9a-fA-F:.]{3,45}$", ip):
+        errors.append("public IP looks wrong")
+    else:
+        app["ip"] = ip
+    try:
+        c = float(body.get("commission", 5))
+        assert 0 <= c <= 100
+        app["commission_bps"] = int(round(c * 100))
+    except Exception:
+        errors.append("commission: a percentage from 0 to 100")
+    app["contact"] = (body.get("contact") or "").strip()[:120]
+    if errors:
+        return None, errors
+    # The vault (staking address) holds the stake and has NO private key: any fresh,
+    # unused 32-byte address works. Chosen once and kept.
+    app.setdefault("staking_address", secrets.token_hex(32))
+    app["saved"] = int(time.time())
+    tmp = APP_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(app, f, indent=2)
+    os.replace(tmp, APP_FILE)
+    return app, []
+
+
+def application_packet():
+    app = load_app()
+    s = status()
+    return {
+        "chain_id": 91338,
+        "node_name": app.get("name"),
+        "public_ip": app.get("ip"),
+        "p2p_port": 42600,
+        "owner_address": app.get("owner"),
+        "payout_address": app.get("payout"),
+        "staking_address": app.get("staking_address"),
+        "commission_bps": app.get("commission_bps"),
+        "consensus_pubkey": s.get("consensus_pubkey"),
+        "contact": app.get("contact"),
+        "uptime_7d_percent": s["uptime"].get("7d"),
+        "days_recorded": s["uptime"].get("days_recorded"),
+        "node_height": s.get("finalized"),
+        "release": s.get("release_tag"),
+        "prepared_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+def chain_stake(addr):
+    r = ask("stake " + addr)
+    if not r or r == "none" or r.startswith("err"):
+        return None
+    return fields(r)
+
+
+def activate():
+    """Point the node at its registered stake - only once the chain shows that stake."""
+    app = load_app()
+    vault = app.get("staking_address")
+    if not vault:
+        return False, "Save the application first."
+    sa = chain_stake(vault)
+    if not sa:
+        return False, "The chain has no stake at %s yet. Wait until TCC confirms your registration is on chain." % vault
+    if sa.get("owner", "").lower() != app.get("owner"):
+        return False, "The stake at that address belongs to a different owner than your application. Nothing was changed."
+    if conf_value("staking_address") == vault:
+        return True, "Already set. Check the Status tab: the role should become validator once you enter the set (at an epoch boundary)."
+    text = open(CONF).read()
+    if re.search(r'^\s*staking_address\s*=', text, re.M):
+        text = re.sub(r'^\s*staking_address\s*=.*$', 'staking_address = "%s"' % vault, text, count=1, flags=re.M)
+    else:
+        text = re.sub(r'^(\s*\[node\]\s*)$', r'\1\nstaking_address = "%s"' % vault, text, count=1, flags=re.M)
+    shutil.copy2(CONF, CONF + ".bak-dashboard")
+    tmp = CONF + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONF)
+    # A root-owned systemd path unit watches this file and restarts the node: the
+    # dashboard itself has no privilege to do it.
+    open(RESTART_REQ, "w").write(str(int(time.time())))
+    return True, "staking_address set. The node is restarting; in about a minute the Status tab shows the key check."
+
+
+# ---------------------------------------------------------------- http
+class H(http.server.BaseHTTPRequestHandler):
+    server_version = "tcc-dashboard"
+
+    def log_message(self, *a):
+        pass
+
+    def _host_ok(self):
+        # Defeat DNS rebinding: only answer requests addressed to localhost.
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    def _send(self, code, body, ctype="application/json"):
+        b = body if isinstance(body, bytes) else (json.dumps(body) if ctype == "application/json" else body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if "charset" not in ctype else ""))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline' 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._send(403, {"error": "open the dashboard as http://localhost:%d" % LISTEN[1]})
+        if self.path == "/" or self.path.startswith("/?"):
+            return self._send(200, PAGE, "text/html")
+        if self.path == "/api/status":
+            return self._send(200, status())
+        if self.path == "/api/application":
+            return self._send(200, {"app": load_app(), "packet": application_packet(), "support": SUPPORT})
+        if self.path == "/api/ip":
+            return self._send(200, {"ip": cached("ip", 3600, public_ip)})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        # The custom header forces a CORS preflight, which this server never answers,
+        # so another website open in the same browser cannot post here.
+        if not self._host_ok() or self.headers.get("X-TCC-Dashboard") != "1":
+            return self._send(403, {"error": "forbidden"})
+        try:
+            n = min(int(self.headers.get("Content-Length", "0")), 20000)
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except Exception:
+            return self._send(400, {"error": "bad request"})
+        if self.path == "/api/application":
+            app, errors = save_app(body)
+            return self._send(200 if app else 400, {"app": app, "errors": errors})
+        if self.path == "/api/activate":
+            ok, msg = activate()
+            return self._send(200 if ok else 409, {"ok": ok, "message": msg})
+        return self._send(404, {"error": "not found"})
+
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TCC node</title>
+<style>
+:root{--bg:#f6f4f9;--card:#fff;--ink:#23123a;--mute:#6b6080;--acc:#d2742f;--ok:#1f8a4c;--warn:#b7791f;--bad:#c0392b;--line:#ece7f3}
+@media(prefers-color-scheme:dark){:root{--bg:#141019;--card:#1e1826;--ink:#efe9f7;--mute:#a497b8;--line:#2d2538}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.55 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{display:flex;align-items:center;gap:14px;padding:16px 22px;border-bottom:1px solid var(--line);background:var(--card)}
+header h1{font-size:18px;margin:0;color:var(--acc)}#pill{font-size:13px;padding:3px 10px;border-radius:99px;background:var(--line)}
+nav{display:flex;gap:4px;padding:0 18px;background:var(--card);border-bottom:1px solid var(--line)}
+nav button{border:0;background:none;padding:12px 14px;font:inherit;color:var(--mute);cursor:pointer;border-bottom:2px solid transparent}
+nav button.on{color:var(--ink);border-color:var(--acc)}
+main{max-width:980px;margin:0 auto;padding:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.k{font-size:12px;color:var(--mute);text-transform:uppercase;letter-spacing:.04em}.v{font-size:22px;font-weight:600;margin-top:2px}.s{font-size:13px;color:var(--mute)}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+h2{font-size:17px;margin:22px 0 8px}.card h3{margin:0 0 6px;font-size:15px}
+#strip{display:flex;gap:1px;height:26px;margin-top:8px}#strip i{flex:1;border-radius:1px;background:var(--line)}
+table{border-collapse:collapse;width:100%}td,th{padding:7px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top;font-size:14px}
+label{display:block;font-size:13px;color:var(--mute);margin:10px 0 3px}input{width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit}
+button.p{background:var(--acc);color:#fff;border:0;border-radius:8px;padding:10px 16px;font:inherit;cursor:pointer;margin-top:12px}
+button.g{background:none;border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:9px 14px;font:inherit;cursor:pointer;margin:12px 6px 0 0}
+code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:break-all}
+.steps li{margin:6px 0}.note{background:var(--line);border-radius:10px;padding:10px 14px;font-size:14px}
+.hide{display:none}
+</style></head><body>
+<header><h1>TCC node</h1><span id="pill">loading…</span><span class="s" id="checked"></span></header>
+<nav><button data-t="status" class="on">Status</button><button data-t="rules">Rules</button><button data-t="validator">Become a validator</button></nav>
+<main>
+<section id="t-status">
+  <div class="grid" id="cards"></div>
+  <h2>Uptime</h2>
+  <div class="card"><div id="uptxt" class="s"></div><div id="strip" title="last 7 days, one bar per hour"></div>
+  <div class="s" style="margin-top:6px">Recorded every minute by this dashboard: the node counts as up when it is running, within 3 blocks of its peers and connected. TCC looks at this record before admitting a validator.</div></div>
+  <h2>Network</h2>
+  <div class="card s">Who is validating and how much failure the network can absorb: <a href="https://tccnetwork.github.io/node-releases/status.html" target="_blank" rel="noopener">network status</a>. Command line on the server: <code>sudo tcc-node-status</code></div>
+</section>
+
+<section id="t-rules" class="hide">
+  <h2>What your node is today</h2>
+  <div class="card">A <b>follower</b>: it downloads and checks every block itself and serves your own RPC on this machine. It signs nothing, so it can never be punished. It earns nothing either: rewards go to stake that validates.</div>
+  <h2>Keys and roles - the part worth understanding</h2>
+  <div class="card"><table>
+   <tr><th>Role</th><th>Where it lives</th><th>What it can do</th></tr>
+   <tr><td><b>Owner</b> wallet</td><td>your wallet app, <b>never on this server</b></td><td>the only key that can register, unbond, change payout or replace the node key</td></tr>
+   <tr><td><b>Consensus</b> key</td><td><code>key_seed</code> in node.toml, on this server</td><td>signs blocks and votes; <b>cannot move a single coin</b></td></tr>
+   <tr><td><b>Payout</b> wallet</td><td>any wallet you choose</td><td>receives the rewards; fixed on chain at registration</td></tr>
+   <tr><td><b>Staking address</b> (vault)</td><td>on chain only</td><td>holds the stake; has no private key</td></tr>
+  </table><p class="s">If this server is ever hacked, the attacker gets only the consensus key. Your owner wallet replaces it and your stake and rewards were never reachable. That is why this dashboard never asks for a private key or recovery phrase - <b>anyone who asks for yours is not TCC</b>.</p></div>
+  <h2>How validation works</h2>
+  <div class="card"><ul class="steps">
+   <li>Blocks every ~10 s. A block is final when validators holding at least <b>2/3</b> of the voting weight sign it.</li>
+   <li>No single validator counts for more than <b>1/3</b> of the vote, however large its stake.</li>
+   <li>The validator set changes only at <b>epoch</b> boundaries (32 blocks, about 5 minutes), and at most <b>2</b> new validators join per epoch.</li>
+   <li>Rewards: a validator in the active set earns <b>16% a year</b> on its stake (self-bond + delegations), paid to the payout wallet. Delegators earn their own rate separately.</li>
+   <li>A validator that stops signing for <b>128 blocks</b> (~21 minutes) is jailed and stops earning until it is back.</li>
+  </ul></div>
+  <h2>Three rules that end a validator</h2>
+  <div class="card"><ol class="steps">
+   <li><b>Never run two machines with the same key.</b> Two signatures at one height is double-signing: the stake is burned and the address is banned forever. This includes "testing the new server while the old one still runs".</li>
+   <li><b>Never copy another node's <code>data/</code> folder.</b> Always sync from scratch.</li>
+   <li><b>Never expose the node RPC</b> (port 43600) or this dashboard to the internet. Both have no login.</li>
+  </ol></div>
+  <h2>The path</h2>
+  <div class="card"><ol class="steps">
+   <li>Run as a follower for at least a week with good uptime (the Status tab records it).</li>
+   <li>Fill in <i>Become a validator</i> and send the application to TCC.</li>
+   <li>When approved, sign the registration with your <b>owner wallet</b> (the payout wallet is set there).</li>
+   <li>Press <i>Point this node at my stake</i>; the dashboard checks the key matches.</li>
+  </ol><p class="s">Full guide: <a href="https://github.com/tccnetwork/node-releases/blob/main/GUIDE.md" target="_blank" rel="noopener">GUIDE.md</a></p></div>
+</section>
+
+<section id="t-validator" class="hide">
+  <div class="note">Becoming a validator is by application while the network grows: a validator that goes offline can stop the chain for everyone, so TCC admits new validators one at a time. Nothing here needs a private key.</div>
+  <h2>1 · Your application</h2>
+  <div class="card">
+   <label>Owner wallet address - the wallet that will sign the registration (keep it off this server)</label><input id="owner" placeholder="64 hex characters">
+   <label>Payout wallet address - where rewards are paid (may be the same as owner)</label><input id="payout" placeholder="64 hex characters">
+   <label>Node name</label><input id="name" maxlength="40" placeholder="e.g. hanoi-node-1">
+   <label>Public IP of this server (peers dial it on port 42600)</label><input id="ip">
+   <label>Commission on delegators' rewards, %</label><input id="commission" type="number" min="0" max="100" step="0.5" value="5">
+   <label>Contact (e-mail or Telegram) so TCC can reply</label><input id="contact" maxlength="120">
+   <button class="p" id="save">Save</button> <span id="saveMsg" class="s"></span>
+  </div>
+  <h2>2 · Send it to TCC</h2>
+  <div class="card"><div id="pk" class="s"></div>
+   <button class="g" id="dl">Download application (.json)</button><button class="g" id="copy">Copy</button><a class="g" id="mail" style="display:inline-block;text-decoration:none;margin:12px 6px 0 0;padding:9px 14px;border:1px solid var(--line);border-radius:8px;color:var(--ink)">E-mail TCC</a>
+   <p class="s">Attach the downloaded file to the e-mail. TCC replies with the next step and the amount to self-bond.</p></div>
+  <h2>3 · After TCC confirms your registration is on chain</h2>
+  <div class="card"><div id="stake" class="s"></div><button class="p" id="act">Point this node at my stake</button> <span id="actMsg" class="s"></span>
+   <p class="s">This writes your staking address into node.toml and restarts the node once. It refuses unless the chain already has that stake under your owner wallet.</p></div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmt=n=>n==null?'–':Number(n).toLocaleString('en-US');
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
+  ['status','rules','validator'].forEach(t=>$('t-'+t).classList.toggle('hide',t!==b.dataset.t)); if(b.dataset.t==='validator')loadApp();});
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-TCC-Dashboard':'1'},body:JSON.stringify(b||{})}).then(r=>r.json());
+function card(k,v,s,cls){return `<div class="card"><div class="k">${k}</div><div class="v ${cls||''}">${v}</div><div class="s">${s||''}</div></div>`}
+let S={};
+async function refresh(){
+  try{S=await fetch('/api/status').then(r=>r.json())}catch(e){$('pill').textContent='dashboard unreachable';return}
+  const gap=(S.network!=null&&S.finalized!=null)?S.network-S.finalized:null;
+  let verdict='healthy',cls='ok';
+  if(S.service!=='active'){verdict='node stopped';cls='bad'}else if(S.finalized==null){verdict='starting / syncing';cls='warn'}
+  else if(gap!=null&&gap>3){verdict='catching up';cls='warn'}else if(S.peers===0){verdict='no peers';cls='bad'}else if(S.role==='key-mismatch'){verdict='KEY MISMATCH';cls='bad'}
+  $('pill').textContent=verdict;$('pill').className=cls;
+  $('checked').textContent='updated '+new Date(S.checked*1000).toLocaleTimeString();
+  const sync=gap==null?'–':gap<=3?'in sync':fmt(gap)+' behind';
+  const eta=gap>100?'about '+Math.round(gap/256)+' min at ~256 blocks/min':'';
+  const role={follower:'Follower',validator:'Validator','key-mismatch':'Key mismatch',unknown:'–'}[S.role];
+  const disk=S.disk_free_gb==null?'–':S.disk_free_gb+' GB free';
+  $('cards').innerHTML=
+    card('Service',S.service==='active'?'Running':esc(S.service),S.restarts>0?'restarted '+S.restarts+'× since boot':'',S.service==='active'?'ok':'bad')+
+    card('Sync',sync,'your block '+fmt(S.finalized)+' · network '+fmt(S.network)+(eta?' · '+eta:''),gap!=null&&gap<=3?'ok':'warn')+
+    card('Peers',fmt(S.peers),S.peers>=2?'connected':S.peers===1?'only one - fragile':'check port 42600',S.peers>=2?'ok':S.peers===1?'warn':'bad')+
+    card('Role',role,S.role==='follower'?'verifies, signs nothing':S.role==='validator'?'key matches the registration':S.role==='key-mismatch'?'this node cannot vote':'',S.role==='key-mismatch'?'bad':'')+
+    card('Memory',S.mem_mb==null?'–':fmt(S.mem_mb)+' MB','of '+fmt(S.mem_total_mb)+' MB')+
+    card('Disk',disk,'of '+fmt(S.disk_total_gb)+' GB',S.disk_free_gb!=null&&S.disk_free_gb<20?'bad':S.disk_free_gb<50?'warn':'')+
+    card('Version',S.version_latest==null?'–':S.version_latest?'Latest':'Update available',S.version_latest===false?'sudo bash install-node.sh --upgrade':esc(S.release_tag||''),S.version_latest===false?'warn':'ok')+
+    card('Uptime 7 days',S.uptime['7d']==null?'–':S.uptime['7d']+'%','recorded for '+S.uptime.days_recorded+' days',S.uptime['7d']>=99?'ok':S.uptime['7d']>=95?'warn':'bad');
+  $('uptxt').textContent=`24 h: ${S.uptime['24h']??'–'}% · 7 days: ${S.uptime['7d']??'–'}% · 30 days: ${S.uptime['30d']??'–'}%`;
+  $('strip').innerHTML=S.uptime.hours.map(v=>`<i style="background:${v==null?'var(--line)':v>=.99?'var(--ok)':v>=.5?'var(--warn)':'var(--bad)'}"></i>`).join('');
+}
+async function loadApp(){
+  const d=await fetch('/api/application').then(r=>r.json()), a=d.app||{};
+  for(const k of ['owner','payout','name','ip','contact'])if(a[k]!=null&&!$(k).value)$(k).value=a[k];
+  if(a.commission_bps!=null)$('commission').value=a.commission_bps/100;
+  if(!$('ip').value)fetch('/api/ip').then(r=>r.json()).then(x=>{if(!$('ip').value)$('ip').value=x.ip||''});
+  const p=d.packet, txt=JSON.stringify(p,null,2);
+  $('pk').innerHTML=p.consensus_pubkey?`This node's consensus <b>public</b> key (safe to share): <div class="mono" style="max-height:70px;overflow:auto;margin-top:4px">${esc(p.consensus_pubkey)}</div>Staking address chosen for you: <span class="mono">${esc(p.staking_address||'save first')}</span>`:'The node is not answering yet - the key appears once it runs.';
+  $('dl').onclick=()=>{const u=URL.createObjectURL(new Blob([txt],{type:'application/json'}));const l=document.createElement('a');l.href=u;l.download='tcc-validator-application-'+(p.node_name||'node')+'.json';l.click()};
+  $('copy').onclick=()=>navigator.clipboard.writeText(txt).then(()=>$('copy').textContent='Copied');
+  $('mail').href='mailto:'+d.support+'?subject='+encodeURIComponent('Validator application: '+(p.node_name||''))+'&body='+encodeURIComponent(
+    `Node name: ${p.node_name}\nPublic IP: ${p.public_ip}:42600\nOwner: ${p.owner_address}\nPayout: ${p.payout_address}\nStaking address: ${p.staking_address}\nCommission: ${(p.commission_bps||0)/100}%\nUptime 7 days: ${p.uptime_7d_percent}% (${p.days_recorded} days recorded)\nContact: ${p.contact}\n\nThe full application, with the consensus public key, is attached as a .json file.`);
+  $('stake').innerHTML=S.staking_address?`This node acts for stake <span class="mono">${esc(S.staking_address)}</span>.`:'Not set yet - the node runs as a follower.';
+}
+$('save').onclick=async()=>{const b={};for(const k of ['owner','payout','name','ip','contact','commission'])b[k]=$(k).value;
+  const r=await post('/api/application',b);$('saveMsg').innerHTML=r.errors&&r.errors.length?'<span class="bad">'+r.errors.map(esc).join('<br>')+'</span>':'<span class="ok">Saved</span>';loadApp()};
+$('act').onclick=async()=>{if(!confirm('Point this node at your registered stake and restart it once?'))return;const r=await post('/api/activate');$('actMsg').innerHTML=`<span class="${r.ok?'ok':'bad'}">${esc(r.message)}</span>`};
+refresh();setInterval(refresh,10000);
+</script></body></html>"""
+
+
+if __name__ == "__main__":
+    threading.Thread(target=uptime_loop, daemon=True).start()
+    srv = http.server.ThreadingHTTPServer(LISTEN, H)
+    print("tcc-dashboard on http://%s:%d" % LISTEN, flush=True)
+    srv.serve_forever()
+TCC_DASHBOARD_EOF
+  chmod 755 /usr/local/bin/tcc-dashboard
+  mkdir -p "$PREFIX/dashboard"; chown tcc:tcc "$PREFIX/dashboard"; chmod 700 "$PREFIX/dashboard"
+  printf '%s\n' \
+    '[Unit]' \
+    'Description=TCC node dashboard (127.0.0.1:8090)' \
+    "After=network-online.target $SVC.service" \
+    '' \
+    '[Service]' \
+    'User=tcc' 'Group=tcc' \
+    'ExecStart=/usr/bin/env python3 /usr/local/bin/tcc-dashboard' \
+    'Restart=always' 'RestartSec=5' \
+    'NoNewPrivileges=yes' 'ProtectSystem=strict' "ReadWritePaths=$PREFIX" 'ProtectHome=yes' \
+    'PrivateTmp=yes' 'PrivateDevices=yes' 'ProtectKernelTunables=yes' 'ProtectControlGroups=yes' \
+    'RestrictSUIDSGID=yes' 'MemoryMax=200M' \
+    '' \
+    '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/tcc-dashboard.service
+  # The dashboard cannot restart the node itself: it drops a request file and this
+  # root-owned path unit does exactly one thing with it.
+  printf '%s\n' \
+    '[Unit]' 'Description=Restart tcc-node when the dashboard asks (after setting staking_address)' '' \
+    '[Path]' "PathExists=$PREFIX/dashboard/restart-request" '' \
+    '[Install]' 'WantedBy=multi-user.target' > /etc/systemd/system/tcc-node-restart.path
+  printf '%s\n' \
+    '[Unit]' 'Description=Restart tcc-node on dashboard request' '' \
+    '[Service]' 'Type=oneshot' \
+    "ExecStart=/bin/rm -f $PREFIX/dashboard/restart-request" \
+    "ExecStart=/bin/systemctl restart $SVC" > /etc/systemd/system/tcc-node-restart.service
+  systemctl daemon-reload
+  systemctl enable --now tcc-node-restart.path >/dev/null 2>&1 || true
+  systemctl enable tcc-dashboard >/dev/null 2>&1 || true
+  systemctl restart tcc-dashboard || true
+}
+
 if [ "$MODE" = upgrade ]; then
   [ -x "$PREFIX/tcc-node4" ] || die "no node at $PREFIX — run without --upgrade first"
-  if cmp -s "$TMP/tcc-node4" "$PREFIX/tcc-node4"; then echo "  already on this release — nothing to do"; exit 0; fi
+  install_tools
+  say "tools" "tcc-node-status, dashboard on 127.0.0.1:8090"
+  if cmp -s "$TMP/tcc-node4" "$PREFIX/tcc-node4"; then echo "  already on this release — binary unchanged"; exit 0; fi
   echo
   echo "== upgrade =="
   BAK="$PREFIX/tcc-node4.prev"
@@ -161,6 +940,8 @@ EOF
   systemctl daemon-reload
   systemctl enable --now $SVC
   say "service" "$(systemctl is-active $SVC)"
+  install_tools
+  say "dashboard" "$(systemctl is-active tcc-dashboard 2>/dev/null) on 127.0.0.1:8090"
 fi
 
 echo
@@ -189,6 +970,14 @@ if [ "$IS_WSL" = 1 ]; then
   echo "    older Windows: netsh portproxy, re-run after every reboot (GUIDE.md, WSL2 section)"
   echo "  · WSL2: turn off Sleep, and start Ubuntu at boot (Task Scheduler) - nothing runs until it is open"
 fi
+echo "  · DASHBOARD (status, rules, become a validator):"
+if [ "$IS_WSL" = 1 ]; then
+  echo "      open http://localhost:8090 in your Windows browser"
+else
+  echo "      on your own computer run:  ssh -L 8090:127.0.0.1:8090 ${SUDO_USER:-root}@$(curl -s -m 5 https://api.ipify.org 2>/dev/null || echo '<server-ip>')"
+  echo "      keep that window open and browse http://localhost:8090   (never open port 8090 to the internet)"
+fi
+echo "  · quick check in the terminal:  sudo tcc-node-status   (or --watch)"
 echo "  · open port 42600/tcp inbound — peers must be able to dial you back"
 echo "  · leave the RPC on 127.0.0.1; it has no authentication"
 echo "  · upgrade later with:  sudo bash install-node.sh --upgrade"
