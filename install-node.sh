@@ -298,6 +298,7 @@ RESTART_REQ = STATE_DIR + "/restart-request"
 REPO = "tccnetwork/node-releases"
 PUBLIC_RPC = ["https://rpc2.pitoall.com/rpc", "https://rpc3.pitoall.com/rpc"]
 SUPPORT = "help.tcc.network@gmail.com"
+WALLET_PAGE = "https://network3.pitoall.com/wallet/validator.html"
 HEX64 = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -583,7 +584,19 @@ def application_packet():
         "node_height": s.get("finalized"),
         "release": s.get("release_tag"),
         "prepared_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "sign_link": sign_link(app, s.get("consensus_pubkey")),
     }
+
+
+def sign_link(app, pk):
+    """Wallet page that signs the registration once TCC has approved. The link carries
+    the payout and a fingerprint of THIS node's key, so the page refuses an approval
+    that differs from what this node prepared."""
+    if not (app.get("staking_address") and app.get("payout") and pk):
+        return None
+    import hashlib
+    fp = hashlib.sha256(bytes.fromhex(pk)).hexdigest()[:16]
+    return "%s?vault=%s&payout=%s&pk=%s" % (WALLET_PAGE, app["staking_address"], app["payout"], fp)
 
 
 def chain_stake(addr):
@@ -746,7 +759,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
   <div class="card"><ol class="steps">
    <li>Run as a follower for at least a week with good uptime (the Status tab records it).</li>
    <li>Fill in <i>Become a validator</i> and send the application to TCC.</li>
-   <li>When approved, sign the registration with your <b>owner wallet</b> (the payout wallet is set there).</li>
+   <li>When approved, open the signing link from step 3 and sign with your <b>owner wallet</b> (this sets the payout wallet on chain).</li>
    <li>Press <i>Point this node at my stake</i>; the dashboard checks the key matches.</li>
   </ol><p class="s">Full guide: <a href="https://github.com/tccnetwork/node-releases/blob/main/GUIDE.md" target="_blank" rel="noopener">GUIDE.md</a></p></div>
 </section>
@@ -767,7 +780,11 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
   <div class="card"><div id="pk" class="s"></div>
    <button class="g" id="dl">Download application (.json)</button><button class="g" id="copy">Copy</button><a class="g" id="mail" style="display:inline-block;text-decoration:none;margin:12px 6px 0 0;padding:9px 14px;border:1px solid var(--line);border-radius:8px;color:var(--ink)">E-mail TCC</a>
    <p class="s">Attach the downloaded file to the e-mail. TCC replies with the next step and the amount to self-bond.</p></div>
-  <h2>3 · After TCC confirms your registration is on chain</h2>
+  <h2>3 · When TCC approves: sign the registration</h2>
+  <div class="card s">Open this link in the browser where your <b>owner</b> wallet is (it shows exactly what you sign and refuses anything that does not match this node):
+   <div id="signlink" class="mono" style="margin-top:6px">save the application first</div>
+   <button class="g" id="copylink">Copy link</button></div>
+  <h2>4 · After the registration is on chain</h2>
   <div class="card"><div id="stake" class="s"></div><button class="p" id="act">Point this node at my stake</button> <span id="actMsg" class="s"></span>
    <p class="s">This writes your staking address into node.toml and restarts the node once. It refuses unless the chain already has that stake under your owner wallet.</p></div>
 </section>
@@ -815,6 +832,8 @@ async function loadApp(){
   $('copy').onclick=()=>navigator.clipboard.writeText(txt).then(()=>$('copy').textContent='Copied');
   $('mail').href='mailto:'+d.support+'?subject='+encodeURIComponent('Validator application: '+(p.node_name||''))+'&body='+encodeURIComponent(
     `Node name: ${p.node_name}\nPublic IP: ${p.public_ip}:42600\nOwner: ${p.owner_address}\nPayout: ${p.payout_address}\nStaking address: ${p.staking_address}\nCommission: ${(p.commission_bps||0)/100}%\nUptime 7 days: ${p.uptime_7d_percent}% (${p.days_recorded} days recorded)\nContact: ${p.contact}\n\nThe full application, with the consensus public key, is attached as a .json file.`);
+  $('signlink').innerHTML=p.sign_link?`<a href="${esc(p.sign_link)}" target="_blank" rel="noopener">${esc(p.sign_link)}</a>`:'save the application first';
+  $('copylink').onclick=()=>p.sign_link&&navigator.clipboard.writeText(p.sign_link).then(()=>$('copylink').textContent='Copied');
   $('stake').innerHTML=S.staking_address?`This node acts for stake <span class="mono">${esc(S.staking_address)}</span>.`:'Not set yet - the node runs as a follower.';
 }
 $('save').onclick=async()=>{const b={};for(const k of ['owner','payout','name','ip','contact','commission'])b[k]=$(k).value;
