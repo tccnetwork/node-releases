@@ -488,6 +488,19 @@ def status():
     else:
         s["role"] = "key-mismatch"
     s["staking_address"] = conf_value("staking_address")
+    # Zero-weight probation (from the chain's probation_height): the node appends
+    # "probation stage S since H seen Q stage_from F" to `stake` while it applies.
+    s["probation"] = None
+    if s["staking_address"]:
+        st_raw = ask("stake " + s["staking_address"])
+        w = (st_raw or "").split()
+        if "probation" in w:
+            i = w.index("probation")
+            try:
+                s["probation"] = {"stage": int(w[i + 2]), "since": int(w[i + 4]),
+                                  "seen": int(w[i + 6]), "stage_from": int(w[i + 8])}
+            except (IndexError, ValueError):
+                pass
     pk = fields(ask("pubkey").replace("\n", " "))
     s["consensus_pubkey"] = pk.get("pubkey")
     mem = sh("systemctl", "show", "-p", "MemoryCurrent", "--value", SVC)
@@ -748,6 +761,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
    <li>The validator set changes only at <b>epoch</b> boundaries (32 blocks, about 5 minutes), and at most <b>2</b> new validators join per epoch.</li>
    <li>Rewards: a validator in the active set earns <b>16% a year</b> on its stake (self-bond + delegations), paid to the payout wallet. Delegators earn their own rate separately.</li>
    <li>A validator that stops signing for <b>128 blocks</b> (~21 minutes) is jailed and stops earning until it is back.</li>
+   <li>A new validator starts on <b>probation</b>: for 7 days it signs every block but its vote carries no weight, so it cannot stop the chain. If it signed at least <b>98%</b> of those blocks it graduates to 25% of its weight, then 50%, then full weight one day apart. It earns the standby rate (14%) while on probation. Being jailed puts it back at the start.</li>
   </ul></div>
   <h2>Three rules that end a validator</h2>
   <div class="card"><ol class="steps">
@@ -813,7 +827,7 @@ async function refresh(){
     card('Service',S.service==='active'?'Running':esc(S.service),S.restarts>0?'restarted '+S.restarts+'× since boot':'',S.service==='active'?'ok':'bad')+
     card('Sync',sync,'your block '+fmt(S.finalized)+' · network '+fmt(S.network)+(eta?' · '+eta:''),gap!=null&&gap<=3?'ok':'warn')+
     card('Peers',fmt(S.peers),S.peers>=2?'connected':S.peers===1?'only one - fragile':'check port 42600',S.peers>=2?'ok':S.peers===1?'warn':'bad')+
-    card('Role',role,S.role==='follower'?'verifies, signs nothing':S.role==='validator'?'key matches the registration':S.role==='key-mismatch'?'this node cannot vote':'',S.role==='key-mismatch'?'bad':'')+
+    card('Role',role,S.role==='follower'?'verifies, signs nothing':S.role==='validator'?(S.probation?probText(S.probation,S.finalized):'key matches the registration'):S.role==='key-mismatch'?'this node cannot vote':'',S.role==='key-mismatch'?'bad':'')+
     card('Memory',S.mem_mb==null?'–':fmt(S.mem_mb)+' MB','of '+fmt(S.mem_total_mb)+' MB')+
     card('Disk',disk,'of '+fmt(S.disk_total_gb)+' GB',S.disk_free_gb!=null&&S.disk_free_gb<20?'bad':S.disk_free_gb<50?'warn':'')+
     card('Version',S.version_latest==null?'–':S.version_latest?'Latest':'Update available',S.version_latest===false?'sudo bash install-node.sh --upgrade':esc(S.release_tag||''),S.version_latest===false?'warn':'ok')+
@@ -821,6 +835,12 @@ async function refresh(){
   $('uptxt').textContent=`24 h: ${S.uptime['24h']??'–'}% · 7 days: ${S.uptime['7d']??'–'}% · 30 days: ${S.uptime['30d']??'–'}%`;
   $('strip').innerHTML=S.uptime.hours.map(v=>`<i style="background:${v==null?'var(--line)':v>=.99?'var(--ok)':v>=.5?'var(--warn)':'var(--bad)'}"></i>`).join('');
 }
+// Probation: 7 days (60,480 blocks) at weight 0 signing >= 98 %, then 25 % and 50 % for a day each.
+function probText(p,fin){
+  if(p.stage===0){const el=Math.max(0,(fin||0)-p.since),pct=el?Math.min(100,100*p.seen/el).toFixed(1):'-',left=Math.max(0,60480-el);
+    return `probation: weight 0, signed ${pct}% of ${el} blocks (98% needed), ~${(left*10/86400).toFixed(1)} days left`}
+  const left=Math.max(0,(p.stage===1?2:1)*8640-Math.max(0,(fin||0)-p.stage_from));
+  return `ramping up: ${p.stage===1?'25':'50'}% of its weight, full weight in ~${(left*10/86400).toFixed(1)} days`}
 async function loadApp(){
   const d=await fetch('/api/application').then(r=>r.json()), a=d.app||{};
   for(const k of ['owner','payout','name','ip','contact'])if(a[k]!=null&&!$(k).value)$(k).value=a[k];
