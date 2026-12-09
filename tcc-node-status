@@ -100,7 +100,7 @@ if [ -n "$PE" ]; then
   else row "peers" "${R}0 connected${N} — check outbound $P2P/tcp and the peers list in $PREFIX/node.toml"; bad; fi
 fi
 if command -v ss >/dev/null; then
-  if ss -ltn 2>/dev/null | grep -q ":$P2P "; then row "p2p port" "listening on $P2P ${D}(open it inbound in your firewall so peers can dial you)${N}"
+  if ss -ltn 2>/dev/null | grep -q ":$P2P "; then row "p2p port" "listening on $P2P ${D}(opening it inbound is recommended: more peers; not required)${N}"
   else row "p2p port" "${Y}not listening on $P2P${N}"; warn; fi
   if ss -ltn 2>/dev/null | grep -E ":${RPC##*:} " | grep -qvE '127\.0\.0\.1|\[::1\]'; then
     row "RPC exposure" "${R}RPC listens beyond 127.0.0.1 — it has no authentication; set rpc = \"127.0.0.1:43600\"${N}"; bad

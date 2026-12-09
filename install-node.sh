@@ -199,7 +199,7 @@ if [ -n "$PE" ]; then
   else row "peers" "${R}0 connected${N} — check outbound $P2P/tcp and the peers list in $PREFIX/node.toml"; bad; fi
 fi
 if command -v ss >/dev/null; then
-  if ss -ltn 2>/dev/null | grep -q ":$P2P "; then row "p2p port" "listening on $P2P ${D}(open it inbound in your firewall so peers can dial you)${N}"
+  if ss -ltn 2>/dev/null | grep -q ":$P2P "; then row "p2p port" "listening on $P2P ${D}(opening it inbound is recommended: more peers; not required)${N}"
   else row "p2p port" "${Y}not listening on $P2P${N}"; warn; fi
   if ss -ltn 2>/dev/null | grep -E ":${RPC##*:} " | grep -qvE '127\.0\.0\.1|\[::1\]'; then
     row "RPC exposure" "${R}RPC listens beyond 127.0.0.1 — it has no authentication; set rpc = \"127.0.0.1:43600\"${N}"; bad
@@ -785,7 +785,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
    <label>Owner wallet address - the wallet that will sign the registration (keep it off this server)</label><input id="owner" placeholder="64 hex characters">
    <label>Payout wallet address - where rewards are paid (may be the same as owner)</label><input id="payout" placeholder="64 hex characters">
    <label>Node name</label><input id="name" maxlength="40" placeholder="e.g. hanoi-node-1">
-   <label>Public IP of this server (peers dial it on port 42600)</label><input id="ip">
+   <label>Public IP of this server (optional - leave empty if it is behind NAT)</label><input id="ip">
    <label>Commission on delegators' rewards, %</label><input id="commission" type="number" min="0" max="100" step="0.5" value="5">
    <label>Contact (e-mail or Telegram) so TCC can reply</label><input id="contact" maxlength="120">
    <button class="p" id="save">Save</button> <span id="saveMsg" class="s"></span>
@@ -851,7 +851,7 @@ async function loadApp(){
   $('dl').onclick=()=>{const u=URL.createObjectURL(new Blob([txt],{type:'application/json'}));const l=document.createElement('a');l.href=u;l.download='tcc-validator-application-'+(p.node_name||'node')+'.json';l.click()};
   $('copy').onclick=()=>navigator.clipboard.writeText(txt).then(()=>$('copy').textContent='Copied');
   $('mail').href='mailto:'+d.support+'?subject='+encodeURIComponent('Validator application: '+(p.node_name||''))+'&body='+encodeURIComponent(
-    `Node name: ${p.node_name}\nPublic IP: ${p.public_ip}:42600\nOwner: ${p.owner_address}\nPayout: ${p.payout_address}\nStaking address: ${p.staking_address}\nCommission: ${(p.commission_bps||0)/100}%\nUptime 7 days: ${p.uptime_7d_percent}% (${p.days_recorded} days recorded)\nContact: ${p.contact}\n\nThe full application, with the consensus public key, is attached as a .json file.`);
+    `Node name: ${p.node_name}\nPublic IP: ${p.public_ip?p.public_ip+':42600':'none (behind NAT)'}\nOwner: ${p.owner_address}\nPayout: ${p.payout_address}\nStaking address: ${p.staking_address}\nCommission: ${(p.commission_bps||0)/100}%\nUptime 7 days: ${p.uptime_7d_percent}% (${p.days_recorded} days recorded)\nContact: ${p.contact}\n\nThe full application, with the consensus public key, is attached as a .json file.`);
   $('signlink').innerHTML=p.sign_link?`<a href="${esc(p.sign_link)}" target="_blank" rel="noopener">${esc(p.sign_link)}</a>`:'save the application first';
   $('copylink').onclick=()=>p.sign_link&&navigator.clipboard.writeText(p.sign_link).then(()=>$('copylink').textContent='Copied');
   $('stake').innerHTML=S.staking_address?`This node acts for stake <span class="mono">${esc(S.staking_address)}</span>.`:'Not set yet - the node runs as a follower.';

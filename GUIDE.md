@@ -19,7 +19,7 @@ make sense.
 | CPU | 4 cores | steady state is a fraction of ONE core — measured 6.4% and 13.9% on the two validators. The cores are headroom for state-sync and catch-up, not for running. **On 4 cores set `TCC_MAX_BACKGROUND_JOBS=2`** — see below. 6 cores is the comfortable number for a validator |
 | RAM | 8 GB | steady state is ~1 GB per node; the margin absorbs sync bursts and leaves room for the OS |
 | Disk | 100 GB SSD, growing | grows ~240 MB/day (measured across three nodes) ⇒ roughly fourteen months; SSD matters, spinning disks fall behind |
-| Network | public IPv4, port `42600/tcp` inbound | peers must be able to dial you back |
+| Network | outbound internet; inbound `42600/tcp` **recommended, not required** | a node behind home NAT that can only dial out works, validators included (tested on testnet: a home-NAT validator signed 363 of 364 blocks). Opening the port gives you more peers and lets others sync from you |
 | Uptime | 24/7 | a validator that is down gets jailed |
 
 ---
@@ -90,7 +90,8 @@ order of magnitude slower for the many small synchronous writes RocksDB makes; a
 on `/mnt/c` falls behind the chain and never catches up.
 
 **Inbound `42600/tcp` does not reach WSL on its own.** WSL2 sits behind NAT, so peers
-dialling you hit Windows and stop there.
+dialling you hit Windows and stop there. The node still works without it — it dials out
+to the seeds and keeps those connections — so the steps below are recommended, not required.
 
 *Windows 11 (22H2 or newer) — preferred:* mirrored networking gives WSL the Windows
 addresses, so there is nothing to forward and nothing that breaks on reboot. In
@@ -249,7 +250,7 @@ block_hash = "f2ec4e471396e65d59895a43e1bce89602a9b7372102f9b0fef5c9ea918cb36d"
 [node]
 key_seed  = "PASTE_FROM_STEP_2"      # SECRET — never share, never reuse
 data_dir  = "/opt/tcc/data"
-listen    = "0.0.0.0:42600"          # must be reachable from the internet
+listen    = "0.0.0.0:42600"          # open it inbound if you can (recommended, not required)
 rpc       = "127.0.0.1:43600"        # LOOPBACK ONLY — see the security note
 # Seeds are deliberately NOT validators. See "Why the seeds are not validators".
 peers = [
