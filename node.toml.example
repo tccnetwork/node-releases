@@ -27,13 +27,13 @@ state_sync_lag_blocks = 1000
 #
 # Verify it yourself before trusting this file — ask two independent sources and
 # see that they agree:
-#   printf 'blockhash 1089000\n' | nc 109.123.234.223 43700
-#   curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' #     -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1089000]}'
+#   printf 'blockhash 1290000\n' | nc 109.123.234.223 43700
+#   curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' #     -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1290000]}'
 #
 # Confirmed 2026-12-01 against node2, val4 and node1 (three hosts) and rpc2/rpc3.
 [checkpoint]
-height     = 1089000
-block_hash = "f2ec4e471396e65d59895a43e1bce89602a9b7372102f9b0fef5c9ea918cb36d"
+height     = 1290000
+block_hash = "7927c518c7b957de3013ae17ec0aa47f342e46ff9ebd337a8f30780972dc71a3"
 
 [node]
 # SECRET. Generate ON THIS SERVER with:  tcc-keygen node-key-seed --staking-seed "<secret phrase>"

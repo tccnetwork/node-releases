@@ -63,12 +63,12 @@ snapshot against, so a hostile snapshot peer is caught instead of believed. Conf
 that value from two independent sources before you trust it:
 
 ```bash
-printf 'blockhash 1089000\n' | nc 109.123.234.223 43700
+printf 'blockhash 1290000\n' | nc 109.123.234.223 43700
 curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1089000]}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1290000]}'
 ```
 
-Both must return `f2ec4e471396e65d59895a43e1bce89602a9b7372102f9b0fef5c9ea918cb36d`.
+Both must return `7927c518c7b957de3013ae17ec0aa47f342e46ff9ebd337a8f30780972dc71a3`.
 
 ## What this repository does not give you
 

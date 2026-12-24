@@ -20,11 +20,11 @@ MODE="install"; [ "${1:-}" = "--upgrade" ] && MODE="upgrade"
 # the six commands a new node needs). The node's own RPC port is not public.
 SNAPSHOT_PEER="109.123.234.223:43700"
 # Weak-subjectivity anchor: the node refuses a snapshot chain whose block at this
-# height does not hash to this value. Read from three nodes on separate hosts and the
-# public RPC on 2026-12-01 — check it yourself, see GUIDE.md. REFRESH EVERY RELEASE: a
+# height does not hash to this value. Read from seven nodes on five hosts and the
+# public RPC on 2026-12-24 — check it yourself, see GUIDE.md. REFRESH EVERY RELEASE: a
 # node replays every block after the anchor (~256 blocks/min on a small VPS).
-CKPT_HEIGHT=1089000
-CKPT_HASH="f2ec4e471396e65d59895a43e1bce89602a9b7372102f9b0fef5c9ea918cb36d"
+CKPT_HEIGHT=1290000
+CKPT_HASH="7927c518c7b957de3013ae17ec0aa47f342e46ff9ebd337a8f30780972dc71a3"
 # Public non-validator nodes. Validators are not listed on purpose.
 PEERS='"109.123.234.223:42601", "46.250.231.130:42604"'
 # Public RPC used only to show the network height. Several names: a domain can be taken away.
