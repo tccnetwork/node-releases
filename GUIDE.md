@@ -518,3 +518,19 @@ and let it re-sync from the anchor.
 Deactivate with the owner key, wait out the unbonding period, then withdraw. Tell the
 operators first: a validator vanishing without notice shrinks the active set, and a
 set that gets too small cannot safely change itself.
+
+## Node rewards 2027
+
+Throughout 2027 (UTC) every node that stays online earns a bonus, followers and validators alike:
+0.5 TCC per fully online hour, rising to 1 TCC per hour after 7 days in a row (at most 24 TCC a day).
+More than 15 minutes offline starts the streak again. Eligible: a KYC-verified TCC account, or at
+least 10,000 TCC delegated from the payout wallet. One rewarded node per account, wallet and IP;
+up to 500 nodes, then a waiting list. Details: https://pitoall.com/run-a-node/#rewards
+
+```bash
+sudo bash install-node.sh --upgrade          # v4.3.3+ adds the tcc-reward tool (existing nodes)
+sudo tcc-reward link 0xYOUR_PAYOUT_WALLET     # prints a code + a link: sign once with that wallet
+tcc-reward status                             # streak, rate, earnings, why a heartbeat did not count
+```
+`tcc-reward` keeps its own key in `/var/lib/tcc-reward` (never the node's `key_seed`) and sends a
+signed heartbeat every 5 minutes with the node's height and the hash of a random recent block.

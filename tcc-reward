@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""tcc-reward — TCC node rewards 2027 (uptime bonus) on this node.
+
+  sudo tcc-reward link 0xYOUR_PAYOUT_WALLET   # join: prints a code + a link to sign with your wallet
+  tcc-reward status                          # your streak, rate and earnings
+  (service) tcc-reward run                   # heartbeat every 5 minutes, started by systemd
+
+What it does: keeps its own reward key in /var/lib/tcc-reward (NOT the node's consensus key),
+and every 5 minutes sends a signed heartbeat with this node's height and the hash of a
+recent block the server picked at random. It reads only the node's local RPC; it never
+reads or sends key_seed, wallet keys or anything else from this machine.
+"""
+import base64, json, os, re, subprocess, sys, time, urllib.request
+
+API = os.environ.get("TCC_REWARD_API", "https://pitoall.com/run-a-node/api/rewards")
+LINK_PAGE = "https://network3.pitoall.com/wallet/node-reward.html"
+DIR = os.environ.get("TCC_REWARD_DIR", "/var/lib/tcc-reward")
+CONF = os.environ.get("TCC_NODE_CONF", "/opt/tcc/node.toml")
+NS = "tcc-node-reward"
+KEY = f"{DIR}/key"
+STATE = f"{DIR}/state.json"
+EVERY = 300
+
+# Heartbeats must leave from the same IP our peers see on p2p, and p2p to our public peers is IPv4.
+# On dual-stack hosts HTTPS would otherwise prefer IPv6 and the IPs would not match.
+import socket as _socket
+_orig_gai = _socket.getaddrinfo
+def _v4_first(host, *a, **k):
+    res = _orig_gai(host, *a, **k)
+    v4 = [r for r in res if r[0] == _socket.AF_INET]
+    return v4 or res
+_socket.getaddrinfo = _v4_first
+
+
+def load():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def save(st):
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def rpc_addr():
+    try:
+        for line in open(CONF):
+            m = re.match(r'\s*rpc\s*=\s*"([^"]+)"', line)
+            if m:
+                return m.group(1)
+    except OSError:
+        pass
+    return "127.0.0.1:43600"
+
+
+def line_rpc(cmd):
+    import socket
+    host, port = rpc_addr().rsplit(":", 1)
+    with socket.create_connection((host, int(port)), 4) as s:
+        s.sendall((cmd + "\n").encode()); s.settimeout(4)
+        return s.recv(4096).decode("ascii", "replace").strip()
+
+
+def ensure_key():
+    os.makedirs(DIR, exist_ok=True)
+    if not os.path.exists(KEY):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "tcc-node-reward", "-f", KEY], check=True)
+    return " ".join(open(KEY + ".pub").read().split()[:2])
+
+
+def sign(msg):
+    p = subprocess.run(["ssh-keygen", "-Y", "sign", "-f", KEY, "-n", NS], input=msg.encode(),
+                       capture_output=True, check=True)
+    return base64.b64encode(p.stdout).decode()
+
+
+def post(path, body):
+    req = urllib.request.Request(API + path, data=json.dumps(body).encode(),
+                                 headers={"content-type": "application/json", "user-agent": "tcc-reward/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            return e.code, {"error": str(e)}
+
+
+def get(path):
+    req = urllib.request.Request(API + path, headers={"user-agent": "tcc-reward/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            return e.code, {"error": str(e)}
+
+
+def cmd_link(payout):
+    payout = payout.strip().lower()
+    if not re.fullmatch(r"0x[0-9a-f]{64}", payout):
+        sys.exit("payout must be a 0x… TCC wallet address (64 hex characters)")
+    pk = ensure_key()
+    ts = str(int(time.time()))
+    code, r = post("/register", {"pk": pk, "payout": payout, "ts": ts, "sig": sign(f"{NS} register {payout} {ts}")})
+    if code != 200:
+        sys.exit(f"registration failed: {r.get('error', r)}")
+    st = load(); st["payout"] = payout; save(st)
+    _fix_owner()
+    if r.get("status") in ("active", "waitlist"):
+        print(f"This node is already in the program ({r['status']}) with this wallet.")
+        return
+    print(f"""
+Node registered. Now prove the payout wallet is yours (within 24 hours):
+
+  1. Open on the device where your TCC wallet is:
+     {LINK_PAGE}?code={r['code']}
+  2. Sign with the wallet {payout}
+
+Your code: {r['code']}
+Eligible: a KYC-verified TCC account, or at least 10,000 TCC delegated from this wallet.
+Rewards count from 1 January 2027 (UTC). Check progress with:  tcc-reward status
+""")
+
+
+def cmd_status():
+    try:
+        pk = " ".join(open(KEY + ".pub").read().split()[:2])
+    except OSError:
+        sys.exit("not joined yet: sudo tcc-reward link 0xYOUR_PAYOUT_WALLET")
+    from urllib.parse import quote
+    code, r = get("/status?pk=" + quote(pk))
+    if code != 200:
+        sys.exit(f"status: {r.get('error', r)}")
+    print(f"status       {r['status']}" + (f" — {r['reason']}" if r.get("reason") else ""))
+    print(f"payout       {r['payout']}  ({r.get('basis') or '-'})")
+    print(f"online       {'yes' if r['online'] else 'NO'} · streak {r['streak_hours']} h · rate {r['rate_now']:.3f} TCC/h")
+    print(f"earned       today {r['earned_today']:.3f} · total {r['earned_total']:.3f} · paid {r['paid_total']:.3f} TCC")
+    if not r["program"]["started"]:
+        print("program      starts 2027-01-01 00:00 UTC (heartbeats before that only keep you connected)")
+    last = load().get("last")
+    if last:
+        print(f"last beat    {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last['t']))} — "
+              f"{'counted' if last.get('counted') else 'NOT counted: ' + str(last.get('reason'))}")
+
+
+def beat(st):
+    fin = line_rpc("finality").split()            # finalized N head M
+    height = fin[1] if len(fin) >= 2 and fin[0] == "finalized" else "0"
+    ans = ""
+    h = st.get("chal", 0)
+    if h:
+        p = line_rpc(f"blockhash {h}").split()
+        ans = p[3] if len(p) >= 4 and p[0] == "height" else "none"
+    ts = str(int(time.time()))
+    code, r = post("/heartbeat", {"pk": " ".join(open(KEY + ".pub").read().split()[:2]), "ts": ts,
+                                  "height": height, "answer": ans, "sig": sign(f"{NS} hb {ts} {height} {ans}")})
+    st["chal"] = (r.get("next") or {}).get("h", 0)
+    st["last"] = {"t": int(ts), "code": code, "counted": r.get("counted"), "reason": r.get("reason") or r.get("error")}
+    save(st)
+
+
+def cmd_run():
+    while True:
+        st = load()
+        if os.path.exists(KEY) and st.get("payout"):
+            try:
+                beat(st)
+            except Exception as e:
+                st["last"] = {"t": int(time.time()), "counted": False, "reason": f"local error: {e}"}
+                save(st)
+        time.sleep(EVERY)
+
+
+def _fix_owner():
+    """link runs as root; the service runs as tcc."""
+    if os.geteuid() == 0:
+        subprocess.run(["chown", "-R", "tcc:tcc", DIR], check=False)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    if a[:1] == ["link"] and len(a) == 2:
+        if os.geteuid() != 0:
+            sys.exit("run with sudo: sudo tcc-reward link 0xYOUR_PAYOUT_WALLET")
+        cmd_link(a[1])
+    elif a[:1] == ["status"]:
+        cmd_status()
+    elif a[:1] == ["run"]:
+        cmd_run()
+    else:
+        print(__doc__.split("\n\n")[0])

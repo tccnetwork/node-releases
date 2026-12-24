@@ -6,7 +6,7 @@ import re
 
 d = pathlib.Path(__file__).resolve().parent
 inst = (d / "install-node.sh").read_text()
-for src, marker in (("tcc-node-status", "TCC_STATUS_EOF"), ("tcc-dashboard", "TCC_DASHBOARD_EOF")):
+for src, marker in (("tcc-node-status", "TCC_STATUS_EOF"), ("tcc-dashboard", "TCC_DASHBOARD_EOF"), ("tcc-reward", "TCC_REWARD_EOF")):
     body = (d / src).read_text()
     assert marker not in body, f"{src} contains its own heredoc marker"
     if not body.endswith("\n"):
@@ -15,4 +15,4 @@ for src, marker in (("tcc-node-status", "TCC_STATUS_EOF"), ("tcc-dashboard", "TC
     assert len(pat.findall(inst)) == 1, f"marker {marker} not found exactly once"
     inst = pat.sub(lambda m: m.group(1) + body + m.group(2), inst)
 (d / "install-node.sh").write_text(inst)
-print("embedded tcc-node-status and tcc-dashboard into install-node.sh")
+print("embedded tcc-node-status, tcc-dashboard and tcc-reward into install-node.sh")
