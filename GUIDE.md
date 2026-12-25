@@ -528,7 +528,7 @@ least 10,000 TCC delegated from the payout wallet. One rewarded node per account
 up to 500 nodes, then a waiting list. Details: https://pitoall.com/run-a-node/#rewards
 
 ```bash
-sudo bash install-node.sh --upgrade          # v4.3.3+ adds the tcc-reward tool (existing nodes)
+sudo bash install-node.sh --upgrade          # v4.3.3+ adds tcc-reward; v4.3.4+ also moves an old [checkpoint] forward
 sudo tcc-reward link 0xYOUR_PAYOUT_WALLET     # prints a code + a link: sign once with that wallet
 tcc-reward status                             # streak, rate, earnings, why a heartbeat did not count
 ```

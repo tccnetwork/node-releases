@@ -1124,21 +1124,44 @@ TCC_REWARD_EOF
   systemctl restart tcc-reward || true
 }
 
+# A node.toml from an older installer keeps its old [checkpoint]; fast-sync then has to walk
+# ~200,000 headers through the rate-limited gate, and people gave up halfway (25/12).
+# Move it forward to this release's checkpoint. Safe on a synced node too: the node only
+# compares the hash once it holds that block, and on the real chain it matches.
+CKPT_MOVED=0
+refresh_checkpoint() {
+  local f="$PREFIX/node.toml" cur
+  [ -f "$f" ] || return 0
+  if grep -qE '109\.123\.234\.223:43601|46\.250\.231\.130:43604' "$f"; then
+    sed -i.bak-upgrade -E 's/109\.123\.234\.223:43601|46\.250\.231\.130:43604/109.123.234.223:43700/' "$f"
+    say "snapshot_peer" "moved to the public gate 109.123.234.223:43700"; CKPT_MOVED=1
+  fi
+  cur=$(awk '/^\[checkpoint\]/{s=1;next} /^\[/{s=0} s && $1=="height"{gsub(/[^0-9]/,"",$3); print $3; exit}' "$f")
+  case "$cur" in ''|*[!0-9]*) return 0 ;; esac
+  [ "$cur" -lt "$CKPT_HEIGHT" ] || return 0
+  cp -p "$f" "$f.bak-ckpt-$cur"
+  awk -v h="$CKPT_HEIGHT" -v b="$CKPT_HASH" '/^\[checkpoint\]/{s=1;print;next} /^\[/{s=0}
+    s && $1=="height"{print "height     = " h; next} s && $1=="block_hash"{print "block_hash = \"" b "\""; next} {print}' "$f" > "$f.ckpt-new"
+  cat "$f.ckpt-new" > "$f"; rm -f "$f.ckpt-new"
+  say "checkpoint" "moved $cur -> $CKPT_HEIGHT (no long header walk)"; CKPT_MOVED=1
+}
+
 if [ "$MODE" = upgrade ]; then
   [ -x "$PREFIX/tcc-node4" ] || die "no node at $PREFIX — run without --upgrade first"
   install_tools
   say "tools" "tcc-node-status, dashboard on 127.0.0.1:8090"
-  if cmp -s "$TMP/tcc-node4" "$PREFIX/tcc-node4"; then echo "  already on this release — binary unchanged"; exit 0; fi
+  refresh_checkpoint
+  if cmp -s "$TMP/tcc-node4" "$PREFIX/tcc-node4"; then
+    echo "  already on this release — binary unchanged"
+    if [ "$CKPT_MOVED" = 1 ]; then systemctl restart $SVC; say "service" "restarted with the updated config"; fi
+    exit 0
+  fi
   echo
   echo "== upgrade =="
   BAK="$PREFIX/tcc-node4.prev"
   cp -p "$PREFIX/tcc-node4" "$BAK"
   # Old configs pointed fast-sync at a port that is no longer public and listed a peer
   # that moved. Fix those two lines only; everything else (key, data dir) is untouched.
-  if grep -qE '109\.123\.234\.223:43601|46\.250\.231\.130:43604' "$PREFIX/node.toml"; then
-    sed -i.bak-upgrade -E 's/109\.123\.234\.223:43601|46\.250\.231\.130:43604/109.123.234.223:43700/' "$PREFIX/node.toml"
-    say "snapshot_peer" "moved to the public gate 109.123.234.223:43700"
-  fi
   sed -i 's/"169\.58\.91\.239:42601",\{0,1\} *//' "$PREFIX/node.toml"
   install -m644 "$TMP/tcc-node.service" /etc/systemd/system/$SVC.service
   systemctl daemon-reload
@@ -1196,10 +1219,13 @@ EOF
     say "config" "$PREFIX/node.toml (new key generated)"
   else
     say "config" "$PREFIX/node.toml (kept — not overwritten)"
+    refresh_checkpoint
   fi
   install -m644 "$TMP/tcc-node.service" /etc/systemd/system/$SVC.service
   systemctl daemon-reload
   systemctl enable --now $SVC
+  # re-running over a node that is already up: restart so a refreshed config takes effect
+  if [ "$CKPT_MOVED" = 1 ]; then systemctl restart $SVC; fi
   say "service" "$(systemctl is-active $SVC)"
   install_tools
   say "dashboard" "$(systemctl is-active tcc-dashboard 2>/dev/null) on 127.0.0.1:8090"
