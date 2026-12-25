@@ -527,8 +527,17 @@ More than 15 minutes offline starts the streak again. Eligible: a KYC-verified T
 least 10,000 TCC delegated from the payout wallet. One rewarded node per account, wallet and IP;
 up to 500 nodes, then a waiting list. Details: https://pitoall.com/run-a-node/#rewards
 
+Rewards are **paid automatically once a day** (shortly after 00:30 UTC, for the previous UTC day)
+straight to the payout wallet — there is nothing to claim.
+
+Not KYC-verified yet? Link the node anyway: it shows as `candidate` and its uptime is counted (no
+rewards). After 5 days online in a row, email help.tcc.network@gmail.com with your payout wallet to
+get your KYC reviewed first (KYC is done in the TCC Network app); once approved, the node joins the
+rewards within about an hour. Plan for the long run: a node with unstable internet or power keeps
+restarting its streak — rent a small VPS instead.
+
 ```bash
-sudo bash install-node.sh --upgrade          # v4.3.3+ adds tcc-reward; v4.3.4+ also moves an old [checkpoint] forward
+sudo bash install-node.sh --upgrade          # v4.3.5: latest tcc-reward (candidate / KYC priority)
 sudo tcc-reward link 0xYOUR_PAYOUT_WALLET     # prints a code + a link: sign once with that wallet
 tcc-reward status                             # streak, rate, earnings, why a heartbeat did not count
 ```

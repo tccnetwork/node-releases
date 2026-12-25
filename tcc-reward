@@ -114,8 +114,8 @@ def cmd_link(payout):
         sys.exit(f"registration failed: {r.get('error', r)}")
     st = load(); st["payout"] = payout; save(st)
     _fix_owner()
-    if r.get("status") in ("active", "waitlist"):
-        print(f"This node is already in the program ({r['status']}) with this wallet.")
+    if r.get("status") in ("active", "waitlist", "candidate"):
+        print(f"This node is already linked ({r['status']}) with this wallet.")
         return
     print(f"""
 Node registered. Now prove the payout wallet is yours (within 24 hours):
@@ -126,6 +126,10 @@ Node registered. Now prove the payout wallet is yours (within 24 hours):
 
 Your code: {r['code']}
 Eligible: a KYC-verified TCC account, or at least 10,000 TCC delegated from this wallet.
+Not verified yet? Link anyway: your uptime is counted, and after 5 days online in a row you can
+email help.tcc.network@gmail.com with your payout wallet for priority KYC (KYC is done in the
+TCC Network app). Run the node for the long term on a stable connection and power supply; if your
+internet or electricity is unreliable, rent a small VPS instead.
 Rewards count from 1 January 2027 (UTC). Check progress with:  tcc-reward status
 """)
 
@@ -142,6 +146,10 @@ def cmd_status():
     print(f"status       {r['status']}" + (f" — {r['reason']}" if r.get("reason") else ""))
     print(f"payout       {r['payout']}  ({r.get('basis') or '-'})")
     print(f"online       {'yes' if r['online'] else 'NO'} · streak {r['streak_hours']} h · rate {r['rate_now']:.3f} TCC/h")
+    if r["status"] == "candidate":
+        h = r["streak_hours"]
+        print("kyc priority " + ("YES - email help.tcc.network@gmail.com with your payout wallet to get your KYC reviewed first"
+                                 if r.get("kyc_priority") else f"after 5 days online in a row ({h} of 120 h so far; going offline over 15 min restarts the count)"))
     print(f"earned       today {r['earned_today']:.3f} · total {r['earned_total']:.3f} · paid {r['paid_total']:.3f} TCC")
     if not r["program"]["started"]:
         print("program      starts 2027-01-01 00:00 UTC (heartbeats before that only keep you connected)")
