@@ -30,6 +30,8 @@ REPO = "tccnetwork/node-releases"
 PUBLIC_RPC = ["https://rpc2.pitoall.com/rpc", "https://rpc3.pitoall.com/rpc"]
 SUPPORT = "help.tcc.network@gmail.com"
 WALLET_PAGE = "https://network3.pitoall.com/wallet/validator.html"
+REWARD_DIR = os.environ.get("TCC_REWARD_DIR", "/var/lib/tcc-reward")
+REWARD_API = os.environ.get("TCC_REWARD_API", "https://pitoall.com/run-a-node/api/rewards")
 HEX64 = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -255,6 +257,29 @@ def status():
 
 
 # ---------------------------------------------------------------- application
+def rewards():
+    """Node rewards 2027, read-only: the PUBLIC half of tcc-reward's key, its last heartbeat,
+    and the reward server's status for that key. Never touches the private key."""
+    try:
+        pk = " ".join(open(REWARD_DIR + "/key.pub").read().split()[:2])
+    except OSError:
+        return {"joined": False, "installed": os.path.exists("/usr/local/bin/tcc-reward")}
+    out = {"joined": True}
+    try:
+        out["last"] = json.load(open(REWARD_DIR + "/state.json")).get("last")
+    except (OSError, ValueError):
+        out["last"] = None
+    from urllib.parse import quote
+    try:
+        with urllib.request.urlopen(REWARD_API + "/status?pk=" + quote(pk), timeout=10) as r:
+            out["server"] = json.load(r)
+    except urllib.error.HTTPError as e:
+        out["server_error"] = "not registered on the reward server" if e.code == 404 else "reward server answered %d" % e.code
+    except Exception:
+        out["server_error"] = "reward server unreachable - try again later"
+    return out
+
+
 def load_app():
     try:
         return json.load(open(APP_FILE))
@@ -412,6 +437,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._send(200, status())
         if self.path == "/api/application":
             return self._send(200, {"app": load_app(), "packet": application_packet(), "support": SUPPORT})
+        if self.path == "/api/rewards":
+            return self._send(200, cached("rewards", 60, rewards))
         if self.path == "/api/ip":
             return self._send(200, {"ip": cached("ip", 3600, public_ip)})
         return self._send(404, {"error": "not found"})
@@ -463,7 +490,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
 .hide{display:none}
 </style></head><body>
 <header><h1>TCC node</h1><span id="pill">loading…</span><span class="s" id="checked"></span></header>
-<nav><button data-t="status" class="on">Status</button><button data-t="rules">Rules</button><button data-t="validator">Become a validator</button></nav>
+<nav><button data-t="status" class="on">Status</button><button data-t="rewards">Rewards</button><button data-t="rules">Rules</button><button data-t="validator">Become a validator</button></nav>
 <main>
 <section id="t-status">
   <div class="grid" id="cards"></div>
@@ -472,6 +499,13 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
   <div class="s" style="margin-top:6px">Recorded every minute by this dashboard: the node counts as up when it is running, within 3 blocks of its peers and connected. TCC looks at this record before admitting a validator.</div></div>
   <h2>Network</h2>
   <div class="card s">Who is validating and how much failure the network can absorb: <a href="https://tccnetwork.github.io/node-releases/status.html" target="_blank" rel="noopener">network status</a>. Command line on the server: <code>sudo tcc-node-status</code></div>
+</section>
+
+<section id="t-rewards" class="hide">
+  <div class="note"><b>Node rewards 2027:</b> 0.5 TCC for each fully online hour, rising to 1 TCC/h after 7 days in a row, up to 24 TCC a day. Offline for more than 15 minutes starts the streak again. Paid automatically once a day (shortly after 00:30 UTC, for the previous day) straight to your payout wallet - <b>nothing to claim</b>. Runs 1 January - 31 December 2027 (UTC).</div>
+  <div class="grid" id="rwcards" style="margin-top:12px"></div>
+  <div class="card" id="rwnote" style="margin-top:12px"></div>
+  <p class="s">Command line on the server: <code>tcc-reward status</code> · Rules: <a href="https://pitoall.com/run-a-node/#rewards" target="_blank" rel="noopener">pitoall.com/run-a-node</a></p>
 </section>
 
 <section id="t-rules" class="hide">
@@ -538,7 +572,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=n=>n==null?'–':Number(n).toLocaleString('en-US');
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
-  ['status','rules','validator'].forEach(t=>$('t-'+t).classList.toggle('hide',t!==b.dataset.t)); if(b.dataset.t==='validator')loadApp();});
+  ['status','rewards','rules','validator'].forEach(t=>$('t-'+t).classList.toggle('hide',t!==b.dataset.t)); if(b.dataset.t==='validator')loadApp(); if(b.dataset.t==='rewards')loadRewards();});
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-TCC-Dashboard':'1'},body:JSON.stringify(b||{})}).then(r=>r.json());
 function card(k,v,s,cls){return `<div class="card"><div class="k">${k}</div><div class="v ${cls||''}">${v}</div><div class="s">${s||''}</div></div>`}
 let S={};
@@ -572,6 +606,32 @@ function probText(p,fin){
     return `probation: weight 0, signed ${pct}% of ${el} blocks (98% needed), ~${(left*10/86400).toFixed(1)} days left`}
   const left=Math.max(0,(p.stage===1?2:1)*8640-Math.max(0,(fin||0)-p.stage_from));
   return `ramping up: ${p.stage===1?'25':'50'}% of its weight, full weight in ~${(left*10/86400).toFixed(1)} days`}
+const T3=n=>n==null?'–':Number(n).toLocaleString('en-US',{maximumFractionDigits:3});
+async function loadRewards(){
+  let d; try{d=await fetch('/api/rewards').then(r=>r.json())}catch(e){$('rwnote').textContent='dashboard unreachable';return}
+  const S2=d.server, note=$('rwnote');
+  if(!d.joined){$('rwcards').innerHTML='';
+    note.innerHTML=d.installed?`This node has not joined yet. On the server run:<pre class="mono">sudo tcc-reward link 0xYOUR_PAYOUT_WALLET</pre>then open the link it prints on the device where that wallet is, and sign. Your payout wallet must belong to a KYC-verified TCC account, or have at least 10,000 TCC delegated. Not verified yet? Link anyway: your uptime counts towards priority KYC.`
+      :'The reward tool is not installed. Update the node: <code>sudo bash install-node.sh --upgrade</code>';return}
+  if(!S2){$('rwcards').innerHTML='';note.innerHTML=`<span class="warn">${esc(d.server_error)}</span>`+(d.server_error&&d.server_error.startsWith('not registered')?'<br>Run <code>sudo tcc-reward link 0xYOUR_PAYOUT_WALLET</code> again.':'');return}
+  const st=S2.status, stCls={active:'ok',waitlist:'warn',candidate:'warn',registered:'warn',rejected:'bad'}[st]||'';
+  const stTxt={active:'Active',waitlist:'Waitlist',candidate:'Candidate',registered:'Not linked yet',rejected:'Rejected'}[st]||esc(st);
+  const pr=st==='candidate'?(S2.kyc_priority?'reached':Math.min(120,S2.streak_hours)+' of 120 h'):null;
+  $('rwcards').innerHTML=
+    card('Status',stTxt,esc(S2.reason||(st==='active'?'earning':'')),stCls)+
+    card('Online',S2.online?'Yes':'No',S2.online?'streak '+S2.streak_hours+' h':'no heartbeat in the last 15 min',S2.online?'ok':'bad')+
+    card('Rate now',T3(S2.rate_now)+' TCC/h',S2.program.started?'per fully online hour':'program starts 1 Jan 2027 UTC')+
+    card('Earned today',T3(S2.earned_today)+' TCC','UTC day')+
+    card('Earned total',T3(S2.earned_total)+' TCC','paid '+T3(S2.paid_total)+' TCC',S2.paid_total>0?'ok':'')+
+    (pr?card('KYC priority',pr==='reached'?'Reached':pr,pr==='reached'?'email help.tcc.network@gmail.com':'5 days online in a row',pr==='reached'?'ok':''):'');
+  const L=d.last, last=L?`Last heartbeat ${new Date(L.t*1000).toLocaleString()}: ${L.counted?'<span class="ok">counted</span>':'<span class="warn">not counted - '+esc(L.reason||'')+'</span>'}`:'No heartbeat sent yet (the tcc-reward service sends one every 5 minutes).';
+  let msg='';
+  if(st==='registered')msg='<b>Finish linking:</b> run <code>sudo tcc-reward link '+esc(S2.payout)+'</code> again and sign the link it prints with that wallet within 24 hours.<br>';
+  if(st==='candidate')msg=S2.kyc_priority?'<b>You reached 5 days online in a row.</b> Email <b>help.tcc.network@gmail.com</b> with your payout wallet to get your KYC reviewed first (KYC is done in the TCC Network app).<br>'
+    :'Your wallet is not KYC-verified and has less than 10,000 TCC delegated, so it does not earn yet. Keep the node online: after 5 days in a row you can ask for priority KYC (done in the TCC Network app).<br>';
+  if(st==='waitlist')msg='All 500 places are taken; you are on the waitlist and join automatically when a place frees up.<br>';
+  note.innerHTML=msg+'Payout wallet <span class="mono">'+esc(S2.payout)+'</span><br>'+last;
+}
 async function loadApp(){
   const d=await fetch('/api/application').then(r=>r.json()), a=d.app||{};
   for(const k of ['owner','payout','name','ip','contact'])if(a[k]!=null&&!$(k).value)$(k).value=a[k];
@@ -591,6 +651,7 @@ $('save').onclick=async()=>{const b={};for(const k of ['owner','payout','name','
   const r=await post('/api/application',b);$('saveMsg').innerHTML=r.errors&&r.errors.length?'<span class="bad">'+r.errors.map(esc).join('<br>')+'</span>':'<span class="ok">Saved</span>';loadApp()};
 $('act').onclick=async()=>{if(!confirm('Point this node at your registered stake and restart it once?'))return;const r=await post('/api/activate');$('actMsg').innerHTML=`<span class="${r.ok?'ok':'bad'}">${esc(r.message)}</span>`};
 refresh();setInterval(refresh,10000);
+{const b=document.querySelector('nav button[data-t="'+location.hash.slice(1)+'"]');if(b)b.click();}
 </script></body></html>"""
 
 

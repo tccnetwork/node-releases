@@ -334,7 +334,8 @@ The installer also sets up two tools:
 
 - **`sudo tcc-node-status`**: a one-screen check in the terminal (running? in sync?
   peers, memory, disk, version, errors in the last hour). `--watch` refreshes every 10 s.
-- **The dashboard**: a web page with your node's status and uptime record, the rules of
+- **The dashboard**: a web page with your node's status and uptime record, your node
+  rewards 2027 (status, streak, earned and paid, KYC-priority progress), the rules of
   TCC validation, and the validator application form. It listens on **127.0.0.1:8090
   only**, because the node RPC behind it has no login. Open it:
   - on the server itself, or in Windows with WSL2: <http://localhost:8090>
@@ -537,7 +538,7 @@ rewards within about an hour. Plan for the long run: a node with unstable intern
 restarting its streak — rent a small VPS instead.
 
 ```bash
-sudo bash install-node.sh --upgrade          # v4.3.5: latest tcc-reward (candidate / KYC priority)
+sudo bash install-node.sh --upgrade          # v4.3.6: dashboard Rewards tab (http://localhost:8090/#rewards)
 sudo tcc-reward link 0xYOUR_PAYOUT_WALLET     # prints a code + a link: sign once with that wallet
 tcc-reward status                             # streak, rate, earnings, why a heartbeat did not count
 ```
