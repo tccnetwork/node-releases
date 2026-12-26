@@ -32,6 +32,8 @@ SUPPORT = "help.tcc.network@gmail.com"
 WALLET_PAGE = "https://network3.pitoall.com/wallet/validator.html"
 REWARD_DIR = os.environ.get("TCC_REWARD_DIR", "/var/lib/tcc-reward")
 REWARD_API = os.environ.get("TCC_REWARD_API", "https://pitoall.com/run-a-node/api/rewards")
+ACCOUNT_API = os.environ.get("TCC_ACCOUNT_API", "https://ram2.pitoall.com")
+MINE_FILE = STATE_DIR + "/mining.json"
 HEX64 = re.compile(r"^(0x)?[0-9a-fA-F]{64}$")
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -280,6 +282,147 @@ def rewards():
     return out
 
 
+# ---------------------------------------------------------------- daily mining (auto-mint)
+# The TCC account's sign-in TOKEN (never the password) is kept in MINE_FILE (mode 600, user tcc).
+# A token cannot move coins (coins on chain need the wallet key, which is never here), and deleting
+# the account or changing its e-mail asks for the password again. It mints only while this dashboard
+# runs AND the node is healthy (running, in sync, connected).
+_mine_lock = threading.Lock()
+
+
+def mine_load():
+    try:
+        return json.load(open(MINE_FILE))
+    except (OSError, ValueError):
+        return {}
+
+
+def mine_save(m):
+    tmp = MINE_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(m, f)
+    os.replace(tmp, MINE_FILE)
+
+
+def account_call(path, body=None, token=None):
+    h = {"Content-Type": "application/json", "User-Agent": "tcc-dashboard/1"}
+    if token:
+        h["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(ACCOUNT_API + path, data=json.dumps(body or {}).encode(), headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            return e.code, {}
+    except Exception as e:
+        return 0, {"msg": "account server unreachable (%s)" % type(e).__name__}
+
+
+def mine_note(m, ok, msg):
+    m["last"] = {"t": int(time.time()), "ok": ok, "msg": msg}
+    m.setdefault("history", []).append(m["last"])
+    m["history"] = m["history"][-30:]
+
+
+def mine_signed_in(d):
+    tok, user = d.get("token"), d.get("user")
+    if not tok or not user:
+        return None
+    with _mine_lock:
+        m = {"user": user, "token": tok, "on": True, "since": int(time.time()), "refreshed": int(time.time()), "due": 0}
+        mine_note(m, True, "signed in")
+        mine_save(m)
+    _cache.pop("mining", None)
+    return m
+
+
+def mine_login(body):
+    user, pwd = str(body.get("user", "")).strip(), str(body.get("pwd", ""))
+    if not user or not pwd:
+        return False, "enter your TCC account name and password", None
+    code, r = account_call("/login", {"user": user, "pwd": pwd})
+    if r.get("can_2fa") and r.get("ve"):
+        return False, "enter the 6-digit code from your authenticator app", r["ve"]
+    if code == 200 and r.get("result") and mine_signed_in(r.get("data") or {}):
+        return True, "signed in as %s" % r["data"]["user"], None
+    return False, r.get("msg") or "sign-in failed (%d)" % code, None
+
+
+def mine_login_2fa(body):
+    ve, ma = str(body.get("ve", "")).strip(), re.sub(r"\s", "", str(body.get("code", "")))
+    if not ve or not ma:
+        return False, "enter the 6-digit code"
+    code, r = account_call("/login/2fa", {"ve": ve, "ma": ma})
+    if code == 200 and r.get("result") and mine_signed_in(r.get("data") or {}):
+        return True, "signed in as %s" % r["data"]["user"]
+    return False, r.get("msg") or "code not accepted (%d)" % code
+
+
+def mine_once():
+    """One pass of the auto-mint loop. Returns quietly when there is nothing to do."""
+    with _mine_lock:
+        m = mine_load()
+        if not m.get("token") or not m.get("on"):
+            return
+        now = int(time.time())
+        if now < m.get("due", 0):
+            return
+        if not sample_ok():
+            m["waiting"] = "node not healthy (stopped, behind or no peers): mining waits for it"
+            mine_save(m)
+            return
+        m.pop("waiting", None)
+        if now - m.get("refreshed", 0) > 86400:          # the token lives 30 days; renew it daily
+            code, r = account_call("/refresh", {}, m["token"])
+            if code == 200 and r.get("token"):
+                m["token"], m["refreshed"] = r["token"], now
+            elif code == 401:
+                m.pop("token", None)
+                mine_note(m, False, "signed out by the account server: sign in again")
+                mine_save(m)
+                return
+        code, r = account_call("/mint", {}, m["token"])
+        if code == 200 and r.get("result"):
+            m["last_mint"], m["due"] = now, now + 86400 + 60
+            mine_note(m, True, "minted - next session in 24 h")
+        elif code == 429 and r.get("next_in_minutes") is not None:
+            m["due"] = now + int(r["next_in_minutes"]) * 60 + 90
+            mine_note(m, True, "session still running: next mint in %s" % _mins(int(r["next_in_minutes"])))
+        elif code == 401:
+            m.pop("token", None)
+            mine_note(m, False, "sign-in expired: sign in again")
+        else:
+            m["due"] = now + 900
+            mine_note(m, False, (r.get("msg") or "mint failed (%d)" % code) + " - retrying in 15 min")
+        mine_save(m)
+    _cache.pop("mining", None)
+
+
+def _mins(n):
+    return "%d h %02d min" % (n // 60, n % 60) if n >= 60 else "%d min" % n
+
+
+def mining_loop():
+    time.sleep(20)
+    while True:
+        try:
+            mine_once()
+        except Exception:
+            pass
+        time.sleep(120)
+
+
+def mining_status():
+    m = mine_load()
+    return {"signed_in": bool(m.get("token")), "user": m.get("user"), "on": bool(m.get("on")),
+            "last_mint": m.get("last_mint"), "due": m.get("due"), "waiting": m.get("waiting"),
+            "last": m.get("last"), "history": (m.get("history") or [])[-10:][::-1], "node_ok": bool(sample_ok())}
+
+
 def load_app():
     try:
         return json.load(open(APP_FILE))
@@ -437,6 +580,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._send(200, status())
         if self.path == "/api/application":
             return self._send(200, {"app": load_app(), "packet": application_packet(), "support": SUPPORT})
+        if self.path == "/api/mining":
+            return self._send(200, mining_status())
         if self.path == "/api/rewards":
             return self._send(200, cached("rewards", 60, rewards))
         if self.path == "/api/ip":
@@ -456,6 +601,32 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/application":
             app, errors = save_app(body)
             return self._send(200 if app else 400, {"app": app, "errors": errors})
+        if self.path == "/api/mining/login":
+            ok, msg, ve = mine_login(body)
+            threading.Thread(target=mine_once, daemon=True).start() if ok else None
+            return self._send(200 if ok else 400, {"ok": ok, "message": msg, "ve": ve})
+        if self.path == "/api/mining/2fa":
+            ok, msg = mine_login_2fa(body)
+            threading.Thread(target=mine_once, daemon=True).start() if ok else None
+            return self._send(200 if ok else 400, {"ok": ok, "message": msg})
+        if self.path == "/api/mining/toggle":
+            with _mine_lock:
+                m = mine_load()
+                if m:
+                    m["on"] = bool(body.get("on"))
+                    if m["on"]:
+                        m["due"] = 0
+                    mine_note(m, True, "auto-mint " + ("on" if m["on"] else "off"))
+                    mine_save(m)
+            threading.Thread(target=mine_once, daemon=True).start()
+            return self._send(200, {"ok": True})
+        if self.path == "/api/mining/logout":
+            with _mine_lock:
+                try:
+                    os.remove(MINE_FILE)
+                except OSError:
+                    pass
+            return self._send(200, {"ok": True})
         if self.path == "/api/activate":
             ok, msg = activate()
             return self._send(200 if ok else 409, {"ok": ok, "message": msg})
@@ -490,7 +661,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
 .hide{display:none}
 </style></head><body>
 <header><h1>TCC node</h1><span id="pill">loading…</span><span class="s" id="checked"></span></header>
-<nav><button data-t="status" class="on">Status</button><button data-t="rewards">Rewards</button><button data-t="rules">Rules</button><button data-t="validator">Become a validator</button></nav>
+<nav><button data-t="status" class="on">Status</button><button data-t="rewards">Rewards</button><button data-t="mining">Mining</button><button data-t="rules">Rules</button><button data-t="validator">Become a validator</button></nav>
 <main>
 <section id="t-status">
   <div class="grid" id="cards"></div>
@@ -506,6 +677,13 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
   <div class="grid" id="rwcards" style="margin-top:12px"></div>
   <div class="card" id="rwnote" style="margin-top:12px"></div>
   <p class="s">Command line on the server: <code>tcc-reward status</code> · Rules: <a href="https://pitoall.com/run-a-node/#rewards" target="_blank" rel="noopener">pitoall.com/run-a-node</a></p>
+</section>
+
+<section id="t-mining" class="hide">
+  <div class="note"><b>Daily mining, automatic.</b> Sign in with your TCC account once: the dashboard presses MINT for you each time the 24-hour session ends - only while this dashboard and your node are running, in sync and connected. Your password is sent to TCC once and never stored; only the sign-in token is kept on this server (readable by the node user only). A token cannot move coins, and deleting the account or changing its e-mail still asks for the password.</div>
+  <div class="card" id="mnbox" style="margin-top:12px"></div>
+  <h2>Recent</h2>
+  <div class="card"><table id="mnhist"></table></div>
 </section>
 
 <section id="t-rules" class="hide">
@@ -572,7 +750,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=n=>n==null?'–':Number(n).toLocaleString('en-US');
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
-  ['status','rewards','rules','validator'].forEach(t=>$('t-'+t).classList.toggle('hide',t!==b.dataset.t)); if(b.dataset.t==='validator')loadApp(); if(b.dataset.t==='rewards')loadRewards();});
+  ['status','rewards','mining','rules','validator'].forEach(t=>$('t-'+t).classList.toggle('hide',t!==b.dataset.t)); if(b.dataset.t==='validator')loadApp(); if(b.dataset.t==='rewards')loadRewards(); if(b.dataset.t==='mining')loadMining();});
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-TCC-Dashboard':'1'},body:JSON.stringify(b||{})}).then(r=>r.json());
 function card(k,v,s,cls){return `<div class="card"><div class="k">${k}</div><div class="v ${cls||''}">${v}</div><div class="s">${s||''}</div></div>`}
 let S={};
@@ -632,6 +810,31 @@ async function loadRewards(){
   if(st==='waitlist')msg='All 500 places are taken; you are on the waitlist and join automatically when a place frees up.<br>';
   note.innerHTML=msg+'Payout wallet <span class="mono">'+esc(S2.payout)+'</span><br>'+last;
 }
+let VE='';
+const hms=s=>{s=Math.max(0,Math.round(s));return String(Math.floor(s/3600)).padStart(2,'0')+':'+String(Math.floor(s%3600/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')};
+async function loadMining(){
+  let d; try{d=await fetch('/api/mining').then(r=>r.json())}catch(e){$('mnbox').textContent='dashboard unreachable';return}
+  const box=$('mnbox');
+  if(!d.signed_in){
+    box.innerHTML=(d.last&&!d.last.ok?`<p class="warn">${esc(d.last.msg)}</p>`:'')+(VE?
+      `<label>6-digit code from your authenticator app</label><input id="mncode" inputmode="numeric" autocomplete="one-time-code" maxlength="8"><button class="p" id="mngo2">Confirm</button> <span id="mnmsg" class="s"></span>`:
+      `<label>TCC account name</label><input id="mnuser" autocomplete="username"><label>Password</label><input id="mnpwd" type="password" autocomplete="current-password"><button class="p" id="mngo">Sign in and start auto-mint</button> <span id="mnmsg" class="s"></span>`);
+    if(VE){$('mngo2').onclick=async()=>{const r=await post('/api/mining/2fa',{ve:VE,code:$('mncode').value});$('mnmsg').innerHTML=`<span class="${r.ok?'ok':'bad'}">${esc(r.message)}</span>`;if(r.ok){VE='';setTimeout(loadMining,1500)}}}
+    else $('mngo').onclick=async()=>{$('mnmsg').textContent='signing in…';const r=await post('/api/mining/login',{user:$('mnuser').value,pwd:$('mnpwd').value});$('mnpwd').value='';
+      if(r.ve){VE=r.ve;return loadMining()}$('mnmsg').innerHTML=`<span class="${r.ok?'ok':'bad'}">${esc(r.message)}</span>`;if(r.ok)setTimeout(loadMining,1500)};
+    $('mnhist').innerHTML='';return}
+  const now=Date.now()/1000, left=d.due?d.due-now:null;
+  let state=!d.on?'<span class="warn">Auto-mint is off</span>':d.waiting?'<span class="warn">Waiting: '+esc(d.waiting)+'</span>':!d.node_ok?'<span class="warn">Waiting for the node to be healthy</span>':
+    left!=null&&left>0?'<span class="ok">Mining</span> - next MINT in <b id="mnleft">'+hms(left)+'</b>':'<span class="ok">Minting now…</span>';
+  box.innerHTML=`<div class="k">Account</div><div class="v">${esc(d.user)}</div><p>${state}</p>`+
+    (d.last_mint?`<p class="s">Last mint by this dashboard: ${new Date(d.last_mint*1000).toLocaleString()}</p>`:'')+
+    `<button class="g" id="mntog">${d.on?'Turn auto-mint off':'Turn auto-mint on'}</button><button class="g" id="mnout">Sign out</button>`;
+  $('mntog').onclick=async()=>{await post('/api/mining/toggle',{on:!d.on});setTimeout(loadMining,1200)};
+  $('mnout').onclick=async()=>{if(!confirm('Sign out and stop auto-mint? The token is deleted from this server.'))return;await post('/api/mining/logout');loadMining()};
+  $('mnhist').innerHTML=(d.history||[]).map(h=>`<tr><td class="s">${new Date(h.t*1000).toLocaleString()}</td><td class="${h.ok?'':'bad'}">${esc(h.msg)}</td></tr>`).join('')||'<tr><td class="s">nothing yet</td></tr>';
+}
+setInterval(()=>{const e=$('mnleft');if(e&&!$('t-mining').classList.contains('hide')){const p=e.textContent.split(':').map(Number),s=p[0]*3600+p[1]*60+p[2]-1;if(s<=0)loadMining();else e.textContent=hms(s)}},1000);
+setInterval(()=>{if(!$('t-mining').classList.contains('hide')&&!document.activeElement.matches('input'))loadMining()},30000);
 async function loadApp(){
   const d=await fetch('/api/application').then(r=>r.json()), a=d.app||{};
   for(const k of ['owner','payout','name','ip','contact'])if(a[k]!=null&&!$(k).value)$(k).value=a[k];
@@ -657,6 +860,7 @@ refresh();setInterval(refresh,10000);
 
 if __name__ == "__main__":
     threading.Thread(target=uptime_loop, daemon=True).start()
+    threading.Thread(target=mining_loop, daemon=True).start()
     srv = http.server.ThreadingHTTPServer(LISTEN, H)
     print("tcc-dashboard on http://%s:%d" % LISTEN, flush=True)
     srv.serve_forever()
