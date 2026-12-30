@@ -673,7 +673,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
 </section>
 
 <section id="t-rewards" class="hide">
-  <div class="note"><b>Node rewards 2027:</b> 0.5 TCC for each fully online hour, rising to 1 TCC/h after 7 days in a row, up to 24 TCC a day. Offline for more than 15 minutes starts the streak again. Paid automatically once a day (shortly after 00:30 UTC, for the previous day) straight to your payout wallet - <b>nothing to claim</b>. Runs 1 January - 31 December 2027 (UTC).</div>
+  <div class="note"><b>Node rewards 2027:</b> 0.5 TCC for each fully online hour, rising to 1 TCC/h after 7 days in a row, up to 24 TCC a day. Offline for more than 15 minutes starts the streak again. Recorded every day and paid to your payout wallet after TCC mainnet launches (date to be announced) - <b>nothing to claim</b>. Planned for mainnet: a 10,000 TCC stake per rewarded node, which can be built up from rewards. Runs 1 January - 31 December 2027 (UTC).</div>
   <div class="grid" id="rwcards" style="margin-top:12px"></div>
   <div class="card" id="rwnote" style="margin-top:12px"></div>
   <p class="s">Command line on the server: <code>tcc-reward status</code> · Rules: <a href="https://pitoall.com/run-a-node/#rewards" target="_blank" rel="noopener">pitoall.com/run-a-node</a></p>
