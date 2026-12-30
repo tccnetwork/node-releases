@@ -141,6 +141,21 @@ if [ -r "$PREFIX/tcc-node4" ]; then
   else row "version" "${Y}update available (${TAG:-new release})${N} → sudo bash install-node.sh --upgrade"; warn; fi
 fi
 
+# ── auto-repair / auto-update ──────────────────────────────────────────────
+if systemctl is-enabled --quiet tcc-nodeguard.timer 2>/dev/null; then
+  EV="/var/tmp/tcc-nodeguard.$SVC.events"
+  if [ -e "/var/tmp/tcc-nodeguard.$SVC.hold" ]; then row "auto-repair" "${Y}paused${N} → sudo rm /var/tmp/tcc-nodeguard.$SVC.hold"; warn
+  elif [ -r "$EV" ] && [ -s "$EV" ]; then
+    LAST=$(tail -1 "$EV"); T=${LAST%% *}; MSG=${LAST#* }
+    row "auto-repair" "on ${D}· last: $(date -d "@$T" '+%d %b %H:%M' 2>/dev/null) ${MSG:0:70}${N}"
+  else row "auto-repair" "${G}on${N} ${D}(nothing to repair so far)${N}"; fi
+else
+  row "auto-repair" "${Y}off${N} → sudo systemctl enable --now tcc-nodeguard.timer"; warn
+fi
+if [ -e "$PREFIX/no-auto-update" ]; then row "auto-update" "off ${D}($PREFIX/no-auto-update)${N}"
+elif systemctl is-enabled --quiet tcc-autoupdate.timer 2>/dev/null; then row "auto-update" "${G}on${N} ${D}(signed releases, daily)${N}"
+else row "auto-update" "${D}not installed${N}"; fi
+
 # ── recent log ─────────────────────────────────────────────────────────────
 if [ "$(id -u)" = 0 ] || id -nG 2>/dev/null | grep -qwE 'systemd-journal|adm'; then
   ERRS=$(journalctl -u "$SVC" --since "-1h" --no-pager -q 2>/dev/null | grep -ciE 'panic|error|fatal' || true)

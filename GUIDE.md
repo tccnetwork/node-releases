@@ -244,8 +244,8 @@ state_sync_lag_blocks = 1000
 # Weak-subjectivity anchor — see "The anchor is not optional" below. Verify it
 # from two independent sources before trusting it.
 [checkpoint]
-height     = 1290000
-block_hash = "7927c518c7b957de3013ae17ec0aa47f342e46ff9ebd337a8f30780972dc71a3"
+height     = 1340000
+block_hash = "8afebb8db222e62b8bb2cd20e0e1eb22176627867430b8c2febe9a8197f4538f"
 
 [node]
 key_seed  = "PASTE_FROM_STEP_2"      # SECRET — never share, never reuse
@@ -292,9 +292,9 @@ a lying peer is caught rather than believed:
 that they agree before you trust the value in the template:
 
 ```bash
-printf 'blockhash 1290000\n' | nc 109.123.234.223 43700
+printf 'blockhash 1340000\n' | nc 109.123.234.223 43700
 curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1290000]}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1340000]}'
 ```
 
 An old anchor is still a real anchor — safety does not decay. What decays is your

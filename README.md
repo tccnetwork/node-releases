@@ -38,6 +38,33 @@ your own node happens on your own box:
 printf 'metrics\n' | nc -w3 127.0.0.1 43600
 ```
 
+## Auto-repair and auto-update (v4.4.0+)
+
+The installer sets up two timers on your node. Both act only on your own machine.
+
+**Auto-repair** (`tcc-nodeguard.timer`, every 2 minutes) is the same guard that watches
+TCC's own nodes. It starts a failed node, restarts one that is stuck, far behind or not
+answering for about 6–10 minutes, removes a memory cap, and re-syncs a node whose finalized
+block is not the chain's (checked against rpc2, rpc3 and the snapshot peer; at most once a
+day). It makes at most 1 restart an hour and 3 a day, then stops and says so. It never
+touches keys or stake. A validator is restarted only while every other validator is voting,
+and a validator you stopped yourself is never started again.
+
+**Auto-update** (`tcc-autoupdate.timer`, once a day at a random time) installs a newer
+`tcc-node4` only if it carries a valid signature from the TCC release key, the same check
+the installer does. It never downloads or runs a script and never touches `node.toml`, keys
+or data. If the new binary does not stay up for 2 minutes, it rolls back and does not try
+that release again. It never goes back to a binary the node already ran, so an older signed
+release cannot be pushed onto it.
+
+```bash
+tcc-node-status                                    # shows both
+sudo touch /var/tmp/tcc-nodeguard.tcc-node.hold    # pause auto-repair (rm to resume)
+sudo systemctl disable --now tcc-nodeguard.timer   # turn auto-repair off
+sudo touch /opt/tcc/no-auto-update                 # turn auto-update off (rm to turn on)
+journalctl -t tcc-nodeguard -t tcc-autoupdate      # what they did
+```
+
 ## What is here
 
 | File | |
@@ -63,12 +90,12 @@ snapshot against, so a hostile snapshot peer is caught instead of believed. Conf
 that value from two independent sources before you trust it:
 
 ```bash
-printf 'blockhash 1290000\n' | nc 109.123.234.223 43700
+printf 'blockhash 1340000\n' | nc 109.123.234.223 43700
 curl -s -X POST https://rpc2.pitoall.com/rpc -H 'content-type: application/json' \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1290000]}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"tcc_getBlockByHeight","params":[1340000]}'
 ```
 
-Both must return `7927c518c7b957de3013ae17ec0aa47f342e46ff9ebd337a8f30780972dc71a3`.
+Both must return `8afebb8db222e62b8bb2cd20e0e1eb22176627867430b8c2febe9a8197f4538f`.
 
 ## What this repository does not give you
 

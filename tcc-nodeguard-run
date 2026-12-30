@@ -1,0 +1,15 @@
+#!/bin/bash
+# tcc-nodeguard-run — started every 2 minutes by tcc-nodeguard.timer (installed by install-node.sh).
+# Reads node.toml on every tick, so a follower that becomes a validator (the dashboard writes
+# staking_address) is guarded as a validator from the next tick on: no restart that could cost
+# the quorum, never started again after an operator stopped it.
+# Turn the guard off:  sudo systemctl disable --now tcc-nodeguard.timer
+# Pause it (maintenance): sudo touch /var/tmp/tcc-nodeguard.tcc-node.hold  (rm to resume)
+set -u
+CFG="${TCC_PREFIX:-/opt/tcc}/node.toml"
+[ -r "$CFG" ] || { echo "no $CFG"; exit 0; }
+val(){ sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" "$CFG" | head -1; }
+RPC=$(val rpc); P2P=$(val listen)
+ST=$(val staking_address | tr 'A-F' 'a-f'); ST=${ST#0x}
+case "$ST" in *[!0-9a-f]*|'') ROLE=follower; ST="" ;; *) ROLE=validator; ST=${ST:0:12} ;; esac
+exec /usr/local/bin/tcc-nodeguard "${TCC_SVC:-tcc-node}" "${RPC##*:}" "${P2P##*:}" system "$ROLE" $ST

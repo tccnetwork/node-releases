@@ -1,0 +1,81 @@
+#!/bin/bash
+# tcc-autoupdate — installs a newer node binary from the latest TCC release, once a day at a
+# random time (tcc-autoupdate.timer, installed by install-node.sh).
+#
+# It installs ONLY a tcc-node4 that carries a valid signature from the TCC release key baked in
+# below — the same check install-node.sh does. It never downloads or runs a script, never touches
+# node.toml, keys or data, and rolls back to the previous binary if the new one does not stay up.
+# Dashboard and tools are not updated here: run `sudo bash install-node.sh --upgrade` for those.
+#
+# Turn it off:  sudo touch /opt/tcc/no-auto-update     (rm the file to turn it back on)
+# Run it now:   sudo systemctl start tcc-autoupdate ; journalctl -u tcc-autoupdate -n 30
+set -u
+PREFIX="${TCC_PREFIX:-/opt/tcc}"
+SVC="${TCC_SVC:-tcc-node}"
+REPO="tccnetwork/node-releases"
+SIGNER='tcc-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBj7uWF/FGm3ER/zqnyj7/4aiyOTiH49xA5HGF6SsP1q'
+BASE="${TCC_RELEASE_BASE:-https://github.com/$REPO/releases/latest/download}"
+HOLD="/var/tmp/tcc-nodeguard.$SVC.hold"   # pauses the guard while we swap the binary
+
+if [ -e "$PREFIX/no-auto-update" ]; then echo "auto-update is off ($PREFIX/no-auto-update exists)"; exit 0; fi
+[ -x "$PREFIX/tcc-node4" ] || { echo "no node at $PREFIX"; exit 0; }
+# A node that was stopped on purpose stays stopped and is not touched.
+systemctl is-enabled --quiet "$SVC" || { echo "$SVC is not enabled — not updating"; exit 0; }
+
+TMP=$(mktemp -d)
+# Whatever happens, lift the guard hold if (and only if) this run created it.
+trap 'rm -rf "$TMP"; if [ -L "$HOLD.autoupdate" ]; then rm -f "$HOLD" "$HOLD.autoupdate"; fi' EXIT
+for f in tcc-node4.sha256 tcc-node4 tcc-node4.sig; do
+  curl -fsSL -m 600 "$BASE/$f" -o "$TMP/$f" || { echo "download of $f failed — will try again tomorrow"; exit 0; }
+  # Same binary as ours: nothing to do, and no need to fetch the rest.
+  if [ "$f" = tcc-node4.sha256 ] && [ "$(cut -c1-64 "$TMP/$f")" = "$(sha256sum "$PREFIX/tcc-node4" | cut -c1-64)" ]; then
+    echo "already on the latest release"; exit 0
+  fi
+done
+( cd "$TMP" && sha256sum -c tcc-node4.sha256 >/dev/null 2>&1 ) || { echo "checksum mismatch — not installing"; exit 1; }
+echo "$SIGNER" > "$TMP/allowed_signers"
+ssh-keygen -Y verify -f "$TMP/allowed_signers" -I tcc-release -n tcc-release -s "$TMP/tcc-node4.sig" < "$TMP/tcc-node4" >/dev/null 2>&1 \
+  || { echo "SIGNATURE INVALID — not installing"; logger -t tcc-autoupdate "refused an unsigned tcc-node4"; exit 1; }
+chmod 755 "$TMP/tcc-node4"
+# A binary that already failed here once is not tried again (no daily stop/rollback loop).
+REFUSED="$PREFIX/autoupdate.refused"
+if [ -f "$REFUSED" ] && [ "$(cat "$REFUSED")" = "$(cut -c1-64 "$TMP/tcc-node4.sha256")" ]; then
+  echo "this release did not stay up here before — skipped (rm $REFUSED to retry)"; exit 0
+fi
+
+# No downgrades: every binary this node has ever run is listed, and none of them is installed
+# again. Someone who takes over the GitHub account cannot forge the signature, but they could
+# re-publish an OLDER signed binary with a known bug; this refuses that. (A human can still
+# install any signed release on purpose with install-node.sh.)
+HIST="$PREFIX/autoupdate.history"
+sha256sum "$PREFIX/tcc-node4" | cut -c1-64 >> "$HIST"; sort -u -o "$HIST" "$HIST"
+if grep -qx "$(cut -c1-64 "$TMP/tcc-node4.sha256")" "$HIST"; then
+  echo "the latest release is a binary this node already ran before — refusing to go back"
+  logger -t tcc-autoupdate "refused a downgrade to $(cut -c1-12 "$TMP/tcc-node4.sha256")"; exit 0
+fi
+NEW=$(cut -c1-12 "$TMP/tcc-node4.sha256"); OLD=$(sha256sum "$PREFIX/tcc-node4" | cut -c1-12)
+echo "updating tcc-node4 $OLD -> $NEW"
+logger -t tcc-autoupdate "updating tcc-node4 $OLD -> $NEW"
+# Only create the hold if none exists, and only remove our own (an operator's hold stays).
+[ -e "$HOLD" ] || { touch "$HOLD" && ln -sf "$HOLD" "$HOLD.autoupdate"; }
+BAK="$PREFIX/tcc-node4.prev"
+cp -p "$PREFIX/tcc-node4" "$BAK"
+systemctl stop "$SVC"
+install -m755 "$TMP/tcc-node4" "$PREFIX/tcc-node4"
+chown tcc:tcc "$PREFIX/tcc-node4" 2>/dev/null || true
+systemctl start "$SVC"
+# Stay up for 2 minutes, i.e. survive past the systemd watchdog's first window.
+OK=1
+for i in $(seq 1 12); do sleep 10; systemctl is-active --quiet "$SVC" || { OK=0; break; }; done
+if [ "$OK" = 1 ] && [ "$(systemctl show "$SVC" -p NRestarts --value 2>/dev/null)" = 0 ]; then
+  echo "done: $SVC is running $NEW (previous kept at $BAK)"
+  logger -t tcc-autoupdate "done: running $NEW"
+else
+  echo "the new binary did not stay up — rolling back to $OLD"
+  logger -t tcc-autoupdate "rolled back to $OLD: $NEW did not stay up"
+  systemctl stop "$SVC"; install -m755 "$BAK" "$PREFIX/tcc-node4"; chown tcc:tcc "$PREFIX/tcc-node4" 2>/dev/null || true
+  systemctl start "$SVC"
+  cut -c1-64 "$TMP/tcc-node4.sha256" > "$REFUSED"
+  exit 1
+fi
+exit 0

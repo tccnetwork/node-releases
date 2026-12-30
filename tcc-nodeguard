@@ -1,0 +1,735 @@
+#!/bin/bash
+# Per-host node guard: watches ONE node on its own machine every 2 minutes and repairs
+# what can be repaired safely, without a human. Every decision is appended to
+# $STATE.events (the dashboard shows it) and to journald (tag tcc-nodeguard).
+#
+# Why local: a repairer with SSH into every host would be one credential that reaches
+# every validator. This one acts only on its own node; it learns about the rest of the
+# chain from the public RPC, which needs no credential at all.
+#
+# Repairs — each rate-limited, all refused while $STATE.hold exists (operator
+# maintenance), and logged as WOULD instead of done while $STATE.dryrun exists:
+#   - unit FAILED (systemd gave up)                        -> start it
+#   - follower/archive enabled but not running ~10 min     -> start it
+#   - p2p listener gone                                    -> restart
+#   - RPC silent ~6 min while the process runs             -> restart
+#   - stuck, or >20 blocks behind the chain for ~6 min     -> restart
+#   - a memory cap on the unit                             -> remove it, live and in the files
+#   - FORKED: its finalized block differs from the chain's -> wipe the database and let
+#     the node fast-sync from its snapshot_peer (validators and followers only)
+#   - HELD AT BOOT because its state does not match its block -> the same repair
+#
+# Forked (2026-09-17): node1 finalized val4's round-2 block at 447,385 while the chain
+# finalized node4's round-3 block. A node never un-finalizes, so it can never follow
+# again; every restart just stalls again, and the watchdog kills it every 15 minutes.
+# Detected when rpc2 and rpc3 agree on a hash for this node's finalized height and it
+# differs from the node's own, on two checks running. The repair is the node's own
+# auto-state-sync done at once: the snapshot_peer is first checked to be on the chain,
+# the database is deleted (a forked database has nothing to keep), and the node lands
+# on the peer's snapshot, walking the header chain from its checkpoint. The last-sign
+# guard (`<data_dir>.lastsign`, beside the database) is kept, so it cannot re-sign
+# anything it signed before. At most once a day; nothing else is done to the node for
+# 30 minutes after it.
+#
+# This guard replaces tcc-p2p-guard, which restarted a validator whenever its p2p port
+# was closed — including while it was still booting — without checking the quorum.
+#
+# Validators: restarted only while the chain is advancing and every OTHER validator is
+# voting, so a restart can never cost the quorum. A validator that was STOPPED (not
+# crashed) is never started: it may be mid-maintenance or moved to another host, and
+# two copies of one validator double-sign. Restart churn is what got two validators
+# permanently slashed on 2026-09-08, hence also: at most one restart an hour and three
+# a day per node, after which the guard stops acting and raises an alarm.
+#
+# Archives are never re-synced from a snapshot (that would cut a hole in the history
+# they exist to keep): a stuck archive gets a restart to re-dial its peers only when
+# its next block is available somewhere, otherwise an alarm naming the missing block.
+# A `frozen` archive holds old history on purpose and does not follow the chain: it is
+# kept running and listening, and never called stuck.
+#
+# It never touches keys, stake, or rollback, and deletes a database only when forked.
+set -u
+UNIT="$1"; RPC_PORT="$2"; P2P_PORT="$3"; SCOPE="${4:-system}"; ROLE="${5:-follower}"; STAKING="${6:-}"
+STATE="${TCC_GUARD_STATE:-/var/tmp/tcc-nodeguard}.$UNIT"
+EVENTS="$STATE.events"          # rolling window the dashboard reads
+HISTORY="$STATE.history"        # every decision ever, never trimmed away
+STALL_CHECKS=5          # height unchanged for ~10 min while the chain moves -> stuck
+BEHIND_ALARM=20         # blocks behind the chain ...
+BEHIND_CHECKS=3         # ... for ~6 min -> behind
+DOWN_START_CHECKS=5     # enabled but not running for ~10 min -> start it
+RPC_DEAD_CHECKS=3       # RPC silent for ~6 min while the process runs -> restart
+VOTE_LAG=20             # a validator this far behind the tip is not voting
+VOTE_SETTLE=45          # before restarting a validator, every other one must cast a NEWER vote within this
+RESTART_MIN_GAP=3600    # at most one restart/start an hour ...
+RESTART_DAY_MAX=3       # ... and three a day, then hands off + alarm
+ARCHIVE_RESTART_GAP=21600
+BOOT_GRACE=300          # a young process is still opening its database
+ALARM_REPEAT=3600       # an unresolved alarm is re-logged once an hour, not every tick
+RSS_SHARE_PCT=40        # a node holding more than this share of the host's RAM is restarted
+HOST_LOW_MB=1500        # host below this much available RAM ...
+HOG_MIN_MB=2048         # ... restarts its largest TCC node if that holds at least this much
+FORK_CHECKS=2           # public sources disagree with this node's finalized block this often -> forked
+STALE_MIN_AGE=1209600   # a leftover database younger than 14 days may be a live recovery
+STALE_SWEEP_GAP=86400   # and the sweep looks at most once a day
+RESYNC_GAP=86400        # at most one wipe-and-resync a day
+RESYNC_GRACE=1800       # after one, leave the node alone while it fast-syncs
+HOST_IO_STALL=20        # /proc/pressure/io "full avg60" >= this % ...
+HOST_MEM_STALL=10       # ... or memory "full avg60" >= this %: the whole host is stalled, see host_stalled
+WEEKLY=604800           # one week: the period of the scheduled restart below
+WEEKLY_SALT=tcc         # spreads the slots apart; see weekly_slot before changing it
+WEEKLY_MIN_AGE=518400   # up 6 days before its slot counts, so a restart is never repeated
+WEEKLY_WINDOW=3600      # the slot is an hour wide; the guard ticks every 2 min inside it
+WEEKLY_MAX_AGE=1036800  # up 12 days means its slot was MISSED (guard down, held, busy)
+
+# Each node's own hour of the week, derived from its unit name. A RANDOM delay would
+# still let two validators collide by chance; a fixed spread cannot. With this salt the
+# three validators land about two days apart and the two pairs that share a host are
+# hours apart — run `TCC_GUARD_PRINT_SLOT=1` on each unit and check that again before
+# renaming one. The week is anchored to the epoch, so day 0 is Thursday UTC.
+weekly_slot(){ echo $(( $(printf '%s' "$UNIT$WEEKLY_SALT" | cksum | cut -d' ' -f1) % WEEKLY )); }
+if [ "${TCC_GUARD_PRINT_SLOT:-0}" = 1 ]; then
+  SL=$(weekly_slot)
+  set -- Thu Fri Sat Sun Mon Tue Wed
+  eval "D=\${$(( SL / 86400 + 1 ))}"
+  printf '%s weekly restart slot: %s %02d:%02d UTC (+%ss into the week)\n' \
+    "$UNIT" "$D" $(( (SL % 86400) / 3600 )) $(( (SL % 3600) / 60 )) "$SL"
+  exit 0
+fi
+
+# ── probes and actions (TCC_GUARD_TEST=1 replaces every one of them) ─────────────
+if [ "${TCC_GUARD_TEST:-0}" = 1 ]; then
+  now(){ echo "${T_NOW:-1000000}"; }
+  unit_state(){ echo "${T_UNIT_STATE:-active}"; }
+  unit_enabled(){ echo "${T_ENABLED:-enabled}"; }
+  proc_age(){ echo "${T_AGE:-9999}"; }
+  boot_hold(){ echo "${T_HOLD:-}"; }
+  node_status(){ echo "${T_STATUS:-}"; }
+  heartbeat_fin(){ echo "${T_HB:-}"; }
+  public_tip(){ echo "${T_TIP:-}"; }
+  public_votes(){ printf '%b' "${T_VOTES:-}"; }
+  # second read after the settle pause; unset = every validator advanced by 6 blocks
+  public_votes_later(){ if [ -n "${T_VOTES2+x}" ]; then printf '%b' "$T_VOTES2"; else public_votes | awk '{$2 += 6; print}'; fi; }
+  public_has_block(){ [ "${T_HAS_BLOCK:-0}" = 1 ]; }
+  holds_early_history(){ [ "${T_EARLY:-0}" = 1 ]; }
+  listening(){ echo "${T_LISTEN:-1}"; }
+  mem_caps(){ echo "${T_CAPS:-max max}"; }
+  free_mb(){ echo "${T_FREE:-99999}"; }
+  rss_mb(){ echo "${T_RSS:-500}"; }
+  host_total_mb(){ echo "${T_TOTAL:-24000}"; }
+  biggest_other_mb(){ echo "${T_OTHER:-0}"; }
+  psi_full60(){ if [ "$1" = io ]; then echo "${T_PSI_IO:-0.00}"; else echo "${T_PSI_MEM:-0.00}"; fi; }
+  do_restart(){ echo restart >> "$STATE.did"; }
+  do_start(){ echo start >> "$STATE.did"; }
+  do_uncap(){ echo uncap >> "$STATE.did"; }
+  own_hash(){ echo "${T_OWN_HASH:-}"; }
+  pub_hash(){ if [ "$1" = rpc2 ]; then echo "${T_PUB2_HASH:-}"; else echo "${T_PUB3_HASH:-}"; fi; }
+  peer_hash(){ echo "${T_PEER_HASH:-}"; }
+  peer_fin(){ echo "${T_PEER_FIN:-}"; }
+  snapshot_peer(){ echo "${T_SNAPPEER-127.0.0.1:1}"; }
+  # Stubbed so the stale sweep — the only thing here that deletes a directory — can be
+  # tested against real fixtures instead of only by hand.
+  config_value(){ echo "${T_DATA_DIR:-}"; }
+  do_resync(){ echo resync >> "$STATE.did"; }
+  syslog(){ :; }
+else
+  now(){ date +%s; }
+  sctl(){ if [ "$SCOPE" = user ]; then systemctl --user "$@"; else systemctl "$@"; fi; }
+  jctl(){ if [ "$SCOPE" = user ]; then journalctl --user "$@"; else journalctl "$@"; fi; }
+  mainpid(){ sctl show "$UNIT" -p MainPID --value 2>/dev/null | tail -1; }
+  unit_state(){ sctl is-active "$UNIT" 2>/dev/null | tail -1; }
+  unit_enabled(){ sctl is-enabled "$UNIT" 2>/dev/null | tail -1; }
+  proc_age(){ ps -o etimes= -p "$(mainpid)" 2>/dev/null | tr -d ' '; }
+  # BOOT HOLD is printed during boot, so only the process's first 15 minutes are read.
+  # Reading its whole life took 7.7 s of CPU on tcc-vps for a node up 6 days (a 4 GB
+  # journal), every 2 minutes, per node — 0.05 s bounded (measured 2026-10-19). With
+  # no age to go on, it falls back to the full read rather than miss a held node.
+  boot_hold(){
+    local age start; age=$(proc_age)
+    if [ -n "$age" ]; then
+      start=$(( $(now) - age ))
+      jctl _PID="$(mainpid)" --since "@$start" --until "@$((start + 900))" --no-pager -o cat 2>/dev/null | grep -m1 "BOOT HOLD"
+    else
+      jctl _PID="$(mainpid)" --no-pager -o cat 2>/dev/null | grep -m1 "BOOT HOLD"
+    fi
+  }
+  node_status(){ printf 'status\n' | timeout 8 nc 127.0.0.1 "$RPC_PORT" 2>/dev/null | head -1; }
+  # Does this node still hold the beginning of the chain? A pruned node answers
+  # "err no block at 1"; a full archive answers with the block. Measured, not declared.
+  holds_early_history(){ printf 'block 1\n' | timeout 8 nc 127.0.0.1 "$RPC_PORT" 2>/dev/null | head -1 | grep -q '^block 1 '; }
+  heartbeat_fin(){ jctl -u "$UNIT" --since "-4min" --no-pager -o cat 2>/dev/null | grep -oE 'finalized=[0-9]+' | tail -1 | cut -d= -f2; }
+  # Public RPC names live under this domain. 2026-11-30: tcc-coin.com is on registrar hold, so every
+  # cross-check failed ("public RPC does not answer") and blocked all safe automatic actions.
+  RPC_DOMAIN="${TCC_GUARD_RPC_DOMAIN:-pitoall.com}"
+  prpc(){  # $1 method, $2 params -> the JSON answer from rpc2, else rpc3
+    local ep r
+    for ep in rpc2 rpc3; do
+      r=$(curl -s -m 10 -A Mozilla/5.0 -X POST "https://$ep.$RPC_DOMAIN" -H 'content-type: application/json' \
+          -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" 2>/dev/null)
+      case "$r" in *'"result"'*) echo "$r"; return 0 ;; esac
+    done
+    return 1
+  }
+  public_tip(){ prpc tcc_getChainTip | grep -oE '"finalized_height": *[0-9]+' | grep -oE '[0-9]+$'; }
+  public_votes_later(){ sleep "$VOTE_SETTLE"; public_votes; }
+  public_votes(){ prpc tcc_listValidators | python3 -c 'import json,sys
+try:
+    for v in json.load(sys.stdin)["result"]:
+        # vote_weight = capped consensus weight, consensus_total = their sum (wei, exact)
+        w = v.get("vote_weight"); t = v.get("consensus_total")
+        print(v["staking_address"].replace("0x", "")[:12], v.get("last_vote_height") or 0,
+              *([int(w), int(t)] if w is not None and t is not None else []))
+except Exception:
+    pass' 2>/dev/null; }
+  public_has_block(){ prpc tcc_getBlockByHeight "[$1]" | python3 -c 'import json,sys
+sys.exit(0 if (json.load(sys.stdin).get("result") or {}).get("height") else 1)' 2>/dev/null; }
+  listening(){ ss -tln 2>/dev/null | grep -cE "[:.]$P2P_PORT\b"; }
+  mem_caps(){
+    local cg; cg=$(cut -d: -f3 "/proc/$(mainpid)/cgroup" 2>/dev/null | head -1)
+    echo "$(cat "/sys/fs/cgroup$cg/memory.high" 2>/dev/null || echo max) $(cat "/sys/fs/cgroup$cg/memory.max" 2>/dev/null || echo max)"
+  }
+  free_mb(){ free -m | awk '/^Mem:/{print $7}'; }
+  rss_mb(){ awk '/VmRSS/{print int($2/1024)}' "/proc/$(mainpid)/status" 2>/dev/null; }
+  host_total_mb(){ free -m | awk '/^Mem:/{print $2}'; }
+  # Share of the last 60 s in which EVERY non-idle task on the host waited for $1 (io | memory).
+  psi_full60(){ awk '/^full/{for(i=1;i<=NF;i++) if($i ~ /^avg60=/){sub(/avg60=/,"",$i); print $i}}' "/proc/pressure/$1" 2>/dev/null; }
+  biggest_other_mb(){  # the largest OTHER TCC node process on this host
+    local me; me=$(mainpid)
+    ps -C tcc-node4 -o pid=,rss= 2>/dev/null | awk -v me="$me" '$1 != me && $2 > m { m = $2 } END { print int(m / 1024) }'
+  }
+  do_restart(){ sctl restart "$UNIT"; }
+  do_start(){ sctl reset-failed "$UNIT" 2>/dev/null; sctl start "$UNIT"; }
+  do_uncap(){  # live first (no restart), then out of every unit file that sets it
+    sctl set-property --runtime "$UNIT" MemoryHigh=infinity MemoryMax=infinity || return 1
+    local f changed=0
+    for f in $(sctl show "$UNIT" -p FragmentPath -p DropInPaths --value 2>/dev/null); do
+      case "$f" in /run/*) continue ;; esac
+      [ -f "$f" ] && grep -qE '^Memory(High|Max)=' "$f" || continue
+      cp -p "$f" "$f.bak-guard-$(date +%Y%m%d%H%M)" && sed -i -E '/^Memory(High|Max)=/d' "$f" && changed=1
+    done
+    [ "$changed" = 1 ] && sctl daemon-reload
+    return 0
+  }
+  syslog(){ logger -t tcc-nodeguard -- "$UNIT $*"; }
+  own_hash(){ printf 'blockhash %s\n' "$1" | timeout 8 nc 127.0.0.1 "$RPC_PORT" 2>/dev/null | awk '$1 == "height" {print $4}'; }
+  pub_hash(){  # $1 rpc2|rpc3 — each asked on its own: the two must AGREE
+    curl -s -m 10 -A Mozilla/5.0 -X POST "https://$1.$RPC_DOMAIN" -H 'content-type: application/json' \
+      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tcc_getBlockByHeight\",\"params\":[$2]}" 2>/dev/null \
+      | grep -oE '"hash": *"[0-9a-f]{64}"' | grep -oE '[0-9a-f]{64}'
+  }
+  node_config(){ sctl show "$UNIT" -p ExecStart --value 2>/dev/null | grep -oE -- '--config [^ ;]+' | head -1 | cut -d' ' -f2; }
+  config_value(){ grep -E "^$1 *=" "$(node_config)" 2>/dev/null | head -1 | sed -E 's/^[^=]*= *"?([^"#]*)"?.*/\1/' | tr -d ' '; }
+  snapshot_peer(){ config_value snapshot_peer; }
+  peer_hash(){  # $1 height — asked of the snapshot_peer the node will land on
+    local p; p=$(snapshot_peer)
+    printf 'blockhash %s\n' "$1" | timeout 8 nc "${p%:*}" "${p##*:}" 2>/dev/null | awk '$1 == "height" {print $4}'
+  }
+  peer_fin(){  # the snapshot_peer's own finalized height
+    local p; p=$(snapshot_peer)
+    printf 'finality\n' | timeout 8 nc "${p%:*}" "${p##*:}" 2>/dev/null | grep -oE 'finalized [0-9]+' | grep -oE '[0-9]+'
+  }
+  do_resync(){
+    local dd; dd=$(config_value data_dir)
+    # Refuse anything that does not look exactly like this node's database.
+    case "$dd" in /*/*) ;; *) echo "data_dir '$dd' is not an absolute path" >&2; return 1 ;; esac
+    [ -f "$dd/CURRENT" ] || { echo "$dd is not a node database" >&2; return 1; }
+    sctl stop "$UNIT" || return 1
+    local i; for i in $(seq 1 60); do [ "$(unit_state)" = active ] || break; sleep 1; done
+    [ "$(unit_state)" = active ] && return 1
+    rm -rf -- "$dd" || return 1
+    sctl start "$UNIT"
+  }
+fi
+
+
+# ── databases left behind by past incidents ──────────────────────────────────────
+#
+# Recoveries leave the old database beside the new one: `data.fork-<ts>`,
+# `data.stuck-<date>`, `data.corrupt-<ts>`, and hand-made ones like `data.old`. On
+# 2026-10-01 there were 25 GB of them across two hosts, from an incident closed five
+# weeks earlier, and one host was at 88%.
+#
+# This is the most dangerous thing in this script, so every rule below fails CLOSED:
+#
+#   1. An ALLOWLIST of name shapes, never a denylist. A denylist eats the next name
+#      nobody has thought of yet — including one an operator makes by hand mid-recovery.
+#      Leaving garbage behind is the safe outcome; deleting the wrong directory is not.
+#   2. A `KEEP` file inside wins over every other rule. Evidence is protected by a
+#      marker a human can place, NOT by hoping a glob misses it:
+#      `data.fork-361813-20260916-202450` (the node1 fork evidence) matches the same
+#      `data.fork-*` shape as the garbage, and a name-shaped rule would have eaten it.
+#   3. 14 days old, by mtime. Something made an hour ago is someone's work in progress.
+#   4. It must BE a database (`CURRENT` present). Anything else is left alone and said
+#      out loud, rather than deleted because it sat in the right place.
+#   5. Never the live `data_dir`, which is read from the config — never guessed, and
+#      never derived from the directory's name.
+#   6. Nothing may hold a file open in it.
+#   7. Not on a tick where the guard is reporting a problem, and not while held. This
+#      one is a courtesy, not the protection: a node can look fine on the first ticks
+#      of a developing incident. What actually protects work in progress is rule 3 —
+#      anything made during an incident is days away from being 14 days old.
+#
+# `data.lastsign*` and `data.lastfrontier` are safe by construction — no allowlisted
+# shape matches them — and wiping `data.lastsign` is what cost two validators
+# permanently on 2026-09-08, so that is not left to one layer alone.
+stale_ok(){  # $1 basename — is this a shape a past incident actually produced?
+  case "$1" in
+    data.fork-*|data.loop-*|data.stuck-*|data.corrupt-*|data.btest-*) return 0 ;;
+    data.bak-*|data.forkbak|data.old|data.x|data.fb*)                 return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+stale_sweep(){
+  command -v lsof >/dev/null 2>&1 || { event OK "stale sweep skipped: no lsof to prove nothing has these open"; return 0; }
+  local live root base path real real_live age out mb kept=0 freed=0
+  live=$(config_value data_dir)
+  case "$live" in /*/*) ;; *) return 0 ;; esac          # no usable data_dir, do nothing
+  root=$(dirname "$live")
+  # The live database by CANONICAL path, not by the string in the config: a trailing
+  # slash, a doubled slash or a symlink makes a plain `=` comparison false for the very
+  # directory the node is using, and then only `lsof` stands between the sweep and it —
+  # which is nothing at all in the seconds after the unit stops.
+  real_live=$(cd "$live" 2>/dev/null && pwd -P) || real_live=""
+  for path in "$root"/data.*; do
+    [ -d "$path" ] || continue
+    [ -L "$path" ] && continue                          # never follow or remove a link
+    base=$(basename "$path")
+    stale_ok "$base" || continue
+    real=$(cd "$path" 2>/dev/null && pwd -P) || continue
+    [ -n "$real_live" ] && [ "$real" = "$real_live" ] && continue
+    [ "$path" = "$live" ] && continue
+    if [ -e "$path/KEEP" ] || [ -e "$path/.keep" ]; then
+      kept=$((kept + 1)); continue                      # a human said keep; silent, it is not news
+    fi
+    # An age that cannot be read counts as TOO YOUNG. Falling back to 0 made the
+    # directory infinitely old and swept it — a failure that deleted rather than kept.
+    age=$(stat -c %Y "$path" 2>/dev/null || stat -f %m "$path" 2>/dev/null) || age=""
+    case "$age" in ''|*[!0-9]*) event OK "left $base alone: could not read how old it is"; continue ;; esac
+    [ $(( $(now) - age )) -ge "$STALE_MIN_AGE" ] || continue
+    if [ ! -f "$path/CURRENT" ]; then
+      event OK "left $base alone: it is not a node database, so the guard does not know what it is"
+      continue
+    fi
+    # One lsof call with stderr FOLDED IN, so its own failure cannot read as "nothing
+    # has this open": any output at all — an open handle or an error message — leaves
+    # the directory where it is. Empty output is the only thing that means empty.
+    out=$(lsof +D "$path" 2>&1)
+    if [ -n "$out" ]; then
+      event OK "left $base alone: lsof is not silent about it ($(printf '%s' "$out" | head -1 | cut -c1-60))"
+      continue
+    fi
+    mb=$(du -sm "$path" 2>/dev/null | cut -f1)
+    if [ -n "${TCC_GUARD_STALE_DRYRUN:-}" ]; then
+      event OK "would remove $base (${mb:-?} MB, $(( ($(now) - age) / 86400 )) days old)"
+    elif rm -rf -- "$path"; then
+      freed=$((freed + ${mb:-0}))
+      event ACTION "removed $base — a leftover database, ${mb:-?} MB, $(( ($(now) - age) / 86400 )) days old"
+    else
+      event ALARM "could not remove $base"
+    fi
+  done
+  [ "$kept" -gt 0 ] && [ "$freed" -gt 0 ] && event OK "kept $kept marked directory(ies)"
+  return 0
+}
+
+# ── events and alarms ────────────────────────────────────────────────────────────
+event(){  # $1 level (ACTION / ALARM / OK), $2 message
+  echo "$(now) $1 $2" >> "$EVENTS"
+  # The full record: the rolling window above is trimmed, this one is the operator's
+  # history of what was ever done to this node (bounded only far out, ~2 MB).
+  echo "$(date '+%F %T') $1 $2" >> "$HISTORY"
+  if [ "$(wc -l < "$HISTORY")" -gt 20000 ]; then tail -n 10000 "$HISTORY" > "$HISTORY.tmp" && mv "$HISTORY.tmp" "$HISTORY"; fi
+  syslog "$1 $2"
+  if [ "$(wc -l < "$EVENTS")" -gt 400 ]; then tail -n 200 "$EVENTS" > "$EVENTS.tmp" && mv "$EVENTS.tmp" "$EVENTS"; fi
+}
+ACTIVE=" "
+raise(){  # $1 kind, $2 message — logged when new, then once an hour while it lasts
+  local f="$STATE.alarm.$1" last
+  ACTIVE="$ACTIVE$1 "
+  last=$(cat "$f" 2>/dev/null); last=${last:-0}   # an empty file (older guard) counts as never logged
+  if [ $(( $(now) - last )) -ge "$ALARM_REPEAT" ]; then event ALARM "$2"; now > "$f"; fi
+}
+cleared(){
+  case "$1" in
+    down)    echo "running again" ;;
+    rpc)     echo "RPC answering again" ;;
+    stuck)   echo "height moving again" ;;
+    behind)  echo "caught up with the chain" ;;
+    p2p)     echo "p2p listener back" ;;
+    cap)     echo "no memory cap any more" ;;
+    mem)     echo "memory back to normal" ;;
+    hostmem) echo "host memory recovered" ;;
+    hold)    echo "boot hold cleared" ;;
+    forked)  echo "back on the chain" ;;
+    *)       echo "$1 cleared" ;;
+  esac
+}
+resolve_rest(){  # anything raised or acted on earlier and absent from this run is fixed
+  local f kind
+  for f in "$STATE".alarm.*; do
+    [ -e "$f" ] || continue
+    kind="${f##*.alarm.}"
+    case "$ACTIVE" in *" $kind "*) continue ;; esac
+    event OK "$(cleared "$kind")"
+    rm -f "$f"
+  done
+}
+
+# Is the whole HOST stalled (not just this node)? Prints why and succeeds when it is.
+# 2026-12-14: a daily restic backup pushed ~5 GB into swap; for ~20 min every task on
+# tcc-vps waited on the disk, node2 and node4 went quiet, and this guard restarted both
+# INTO the stall. Killed mid-write, each came back with a state that did not match its
+# block (BOOT HOLD) and needed a full re-sync; left alone they would have resumed when
+# the disk freed up. A restart cannot fix a stalled host, so: wait, and say why.
+host_stalled(){
+  local io mem
+  io=$(psi_full60 io); mem=$(psi_full60 memory)
+  io=${io:-0}; mem=${mem:-0}
+  if awk -v a="$io" -v b="$mem" -v x="$HOST_IO_STALL" -v y="$HOST_MEM_STALL" 'BEGIN{exit !(a+0 >= x || b+0 >= y)}'; then
+    echo "the whole host is stalled (I/O full ${io}%, memory full ${mem}% over 60 s)"; return 0
+  fi
+  return 1
+}
+
+act(){  # $1 kind, $2 action (restart | start | uncap), $3 reason
+  local kind="$1" action="$2" why="$3" t last recent gap
+  t=$(now)
+  if [ "$action" = uncap ]; then
+    last=$(cat "$STATE.uncapped" 2>/dev/null); last=${last:-0}
+    if [ $((t - last)) -lt 3600 ]; then raise "$kind" "$why — removal already attempted within the hour and the cap is still there"; return 1; fi
+  elif [ "$action" = resync ]; then
+    last=$(cat "$STATE.resynced" 2>/dev/null); last=${last:-0}
+    if [ $((t - last)) -lt "$RESYNC_GAP" ]; then raise "$kind" "$why — already wiped and re-synced $(( (t - last) / 3600 )) h ago and it is forked again; needs a human"; return 1; fi
+  else
+    gap=$RESTART_MIN_GAP; [ "$ROLE" = archive ] && gap=$ARCHIVE_RESTART_GAP
+    last=$(tail -n 1 "$STATE.restarts" 2>/dev/null); last=${last:-0}
+    recent=$(awk -v c=$((t - 86400)) '$1 >= c' "$STATE.restarts" 2>/dev/null | wc -l | tr -d ' ')
+    if [ $((t - last)) -lt "$gap" ]; then
+      raise "$kind" "$why — acted $(( (t - last) / 60 )) min ago and that did not fix it; waiting before trying again"; return 1
+    fi
+    if [ "${recent:-0}" -ge "$RESTART_DAY_MAX" ]; then
+      raise "$kind" "$why — $recent automatic restarts in 24 h did not fix it; stopped acting, needs a human"; return 1
+    fi
+  fi
+  # Never restart or wipe INTO a host-wide stall (see host_stalled). Memory restarts are
+  # the exception: freeing a hog's RAM is what ends that kind of stall.
+  if [ "$kind" != mem ] && { [ "$action" = restart ] || [ "$action" = resync ]; } && STALLED=$(host_stalled); then
+    raise "$kind" "$why — NOT ${action}ing: $STALLED; a ${action} now would kill it mid-write, waiting for the host to recover"; return 1
+  fi
+  if [ -e "$STATE.dryrun" ]; then raise "$kind" "WOULD $action: $why (dry-run)"; return 0; fi
+  event ACTION "$action: $why"
+  if "do_$action"; then
+    if [ "$action" = uncap ]; then echo "$t" > "$STATE.uncapped"; elif [ "$action" = resync ]; then echo "$t" > "$STATE.resynced"; echo 0 > "$STATE.forkn"; else echo "$t" >> "$STATE.restarts"; tail -n 20 "$STATE.restarts" > "$STATE.restarts.tmp" && mv "$STATE.restarts.tmp" "$STATE.restarts"; fi
+    # Mark it open: the next clean run reports it fixed, and the first check after the
+    # boot grace that still finds it broken says so at once (0 = nothing logged yet).
+    ACTIVE="$ACTIVE$kind "; echo 0 > "$STATE.alarm.$kind"
+  else
+    raise "$kind" "$action FAILED: $why"
+  fi
+}
+
+# Why this node must never be wiped — empty when wiping it is allowed.
+#
+# The declared role is a word somebody typed into a unit file once, and for the one
+# decision here that cannot be undone that is not enough: obs130 ran for months as
+# `follower` while holding every block since genesis, one of only two full copies of
+# this chain's history (found 2026-09-25). So ask the NODE as well. A pruned node
+# answers "err no block at 1"; an archive answers with the block.
+never_wipe(){
+  case "$ROLE" in
+    archive|frozen) echo "it is declared $ROLE"; return 0 ;;
+  esac
+  if holds_early_history; then
+    echo "it still holds block 1, so it is a full archive whatever its unit file says"
+    return 0
+  fi
+  return 1
+}
+
+peer_is_current(){  # never wipe onto a peer that is itself stale or unreachable
+  local pf; pf=$(peer_fin)
+  [ -n "$pf" ] || return 1
+  [ -n "$TIP" ] || return 0            # no public tip to compare against: the peer answering is all we have
+  [ $((TIP - pf)) -le "$BEHIND_ALARM" ]
+}
+
+# Would the chain keep its quorum without this validator? Reads lines "addr last_vote
+# [vote_weight consensus_total]" (no weight = 1 each, total = their sum). Counts the
+# weight of the OTHER validators that vote within VOTE_LAG of the tip — and, when a
+# second read is given, voted on something newer in it — and wants that weight to be
+# at least 2/3 of the total (the engine's own test: signed*3 >= total*2). Exact integer
+# arithmetic: weights are ~1e23 wei and three equal stakes sit at exactly 2/3.
+# Zero-weight validators (probation) count for nothing either way.
+quorum_without_me(){  # $1 first read, $2 second read or "-" for none, $3 tip. Prints the reason when not.
+  Q_FIRST="$1" Q_LATER="$2" Q_TIP="$3" Q_SELF="${STAKING:0:12}" Q_LAG="$VOTE_LAG" Q_SETTLE="$VOTE_SETTLE" python3 -c '
+import os, sys
+def parse(s):
+    out = {}
+    for line in s.splitlines():
+        p = line.split()
+        if len(p) >= 2:
+            out[p[0]] = (int(p[1]), int(p[2]) if len(p) > 2 else 1, int(p[3]) if len(p) > 3 else None)
+    return out
+e = os.environ
+first, later = parse(e["Q_FIRST"]), (None if e["Q_LATER"] == "-" else parse(e["Q_LATER"]))
+tip, me, lag = int(e["Q_TIP"]), e["Q_SELF"], int(e["Q_LAG"])
+totals = [t for _, _, t in first.values() if t is not None]
+total = totals[0] if totals else sum(w for _, w, _ in first.values())
+if total <= 0:
+    print("no validator weight visible on the public RPC"); sys.exit(1)
+ok, silent, stalled = 0, [], []
+for a, (lv, w, _) in first.items():
+    if a == me or w == 0:
+        continue
+    if tip - lv > lag:
+        silent.append(a)
+    elif later is not None and not (a in later and later[a][0] > lv):
+        stalled.append(a)
+    else:
+        ok += w
+if ok * 3 >= total * 2:
+    sys.exit(0)
+pct = ok * 10000 // total / 100
+why = []
+if silent:  why.append("not voting: " + " ".join(silent))
+if stalled: why.append("cast no new vote in %ss (maybe restarting right now): %s" % (e["Q_SETTLE"], " ".join(stalled)))
+if not why: why.append("this validator holds too much of the weight")
+print("without this validator only %.2f%% of the vote weight would be voting, the quorum needs 2/3 — %s" % (pct, "; ".join(why)))
+sys.exit(1)'
+}
+
+validator_safe(){  # $1 tip, $2 previous tip, $3 "quick" = skip the settle re-read. Prints why not and fails when a restart could cost the quorum.
+  local tip="$1" prev="$2" first
+  if [ -z "$tip" ]; then echo "the public RPC does not answer, so the rest of the set cannot be checked"; return 1; fi
+  if [ -z "$prev" ] || [ "$tip" -le "$prev" ]; then echo "the chain is not seen advancing — a consensus problem is not fixed by restarting validators"; return 1; fi
+  first=$(public_votes)
+  quorum_without_me "$first" - "$tip" || return 1
+  # "Last vote within VOTE_LAG" is still true for ~200 s after another validator went
+  # down — e.g. its own guard restarted it a minute ago. So ask again after a pause:
+  # only validators that voted on something NEWER since the first read count. Healthy
+  # ones were seen idle up to ~30 s (a QC needs only 2/3 of the signatures), hence 45 s.
+  # Weight, not head count: a dark validator with little weight must not block every
+  # operator restart, and one with enough weight must (1/12 review).
+  [ "${3:-}" = quick ] && return 0   # pre-check only; the restart itself re-checks in full
+  quorum_without_me "$first" "$(public_votes_later)" "$tip"
+}
+
+# ── the check ─────────────────────────────────────────────────────────────────────
+[ -e "$STATE.hold" ] && exit 0   # operator maintenance: hands off entirely
+RESYNCED=$(cat "$STATE.resynced" 2>/dev/null); RESYNCED=${RESYNCED:-0}
+[ $(( $(now) - RESYNCED )) -lt "$RESYNC_GRACE" ] && exit 0   # fast-syncing after a wipe
+
+ST=$(unit_state)
+case "$ST" in
+  active) echo 0 > "$STATE.down" ;;
+  failed) act down start "unit FAILED — systemd gave up restarting it"; exit 0 ;;
+  *)
+    [ "$(unit_enabled)" = enabled ] || exit 0   # disabled on purpose: not ours to start
+    N=$(( $(cat "$STATE.down" 2>/dev/null || echo 0) + 1 )); echo "$N" > "$STATE.down"
+    if [ "$N" -ge "$DOWN_START_CHECKS" ]; then
+      if [ "$ROLE" = validator ]; then
+        raise down "validator stopped ($ST) for ~$((N * 2)) min — not starting it automatically: it may be under maintenance or moved, and two copies of one validator double-sign"
+      else
+        act down start "not running ($ST) for ~$((N * 2)) min although it is enabled"
+      fi
+    fi
+    exit 0 ;;
+esac
+
+AGE=$(proc_age)
+if [ -z "$AGE" ] || [ "$AGE" -lt "$BOOT_GRACE" ]; then exit 0; fi
+
+# The chain's own view, read before anything is decided: the held-at-boot branch below
+# needs it too (a validator is never re-synced while the rest of the set is not voting).
+TIP=$(public_tip)
+PREVTIP=$(cat "$STATE.tip" 2>/dev/null || echo "")
+[ -n "$TIP" ] && echo "$TIP" > "$STATE.tip"
+
+HOLD=$(boot_hold)
+if [ -n "$HOLD" ]; then
+  # A node that held because its STATE does not match the block it is on is repairable,
+  # and the repair is the one the guard already knows: wipe and fast-sync from the
+  # snapshot_peer. val4 sat held this way on 2026-09-18 until an operator did exactly
+  # that by hand. Any OTHER hold reason is still left for a human.
+  case "$HOLD" in
+    *"does not match the block"*)
+      WHY_HOLD="held at boot: its state does not match the block it is on ($(echo "$HOLD" | grep -oE 'height [0-9]+' | head -1))"
+      if NOWIPE=$(never_wipe); then
+        raise hold "$WHY_HOLD — never wiped: $NOWIPE, and its history would go; needs a human"
+      elif [ -z "$(snapshot_peer)" ]; then
+        raise hold "$WHY_HOLD — no snapshot_peer configured to re-sync from; needs a human"
+      elif ! peer_is_current; then
+        raise hold "$WHY_HOLD — its snapshot_peer $(snapshot_peer) is not near the chain tip; not re-syncing from it"
+      elif [ "$ROLE" = validator ] && [ -z "$STAKING" ]; then
+        raise hold "$WHY_HOLD — this validator's staking address is not configured for the quorum check"
+      elif [ "$ROLE" = validator ] && ! WHY=$(validator_safe "$TIP" "$PREVTIP"); then
+        raise hold "$WHY_HOLD — not re-syncing a validator now: $WHY"
+      else
+        act hold resync "$WHY_HOLD — wiping its database and fast-syncing from $(snapshot_peer)"
+      fi ;;
+    *) raise hold "held at boot, left alone on purpose: $(echo "$HOLD" | cut -c1-160)" ;;
+  esac
+  exit 0
+fi
+
+STATUS=$(node_status)
+H=$(echo "$STATUS" | grep -oE 'finalized [0-9]+' | grep -oE '[0-9]+')
+OWN_BEHIND=$(echo "$STATUS" | grep -oE 'behind [0-9]+' | grep -oE '[0-9]+')
+# While a node replays a long backlog its line-RPC can stay unanswered for many minutes
+# (seen on archive2, 2026-09-15). Its heartbeat in the journal still says how far it has
+# got: a height that keeps rising there is a busy node, not a dead one.
+if [ -z "$H" ]; then
+  HB=$(heartbeat_fin); PHB=$(cat "$STATE.hb" 2>/dev/null)
+  [ -n "$HB" ] && echo "$HB" > "$STATE.hb"
+  if [ -n "$HB" ] && [ -n "$PHB" ] && [ "$HB" -gt "$PHB" ]; then H=$HB; fi
+fi
+# The node's own `behind` cannot say it is lost: obs2 rejected every block for a week
+# and reported `behind 0`, because a rejected block never counts as seen. The public
+# tip is the outside reference; during a chain-wide halt it stops too, so this stays quiet.
+LAG=${OWN_BEHIND:-0}
+if [ -n "$H" ] && [ -n "$TIP" ] && [ "$TIP" -gt "$H" ] && [ $((TIP - H)) -gt "$LAG" ]; then LAG=$((TIP - H)); fi
+LISTEN=$(listening)
+
+# Forked? Asked only once the chain is past this node's finalized height, so both
+# public sources have finalized it too.
+FORKED=0; CANON=""
+if [ -n "$H" ] && [ -n "$TIP" ] && [ "$TIP" -ge $((H + 2)) ] && [ "$ROLE" != frozen ]; then
+  OWN=$(own_hash "$H"); P2=$(pub_hash rpc2 "$H"); P3=$(pub_hash rpc3 "$H")
+  FK=$(cat "$STATE.forkn" 2>/dev/null); FK=${FK:-0}
+  if [ -n "$OWN" ] && [ -n "$P2" ] && [ "$P2" = "$P3" ] && [ "$OWN" != "$P2" ]; then FK=$((FK + 1)); else FK=0; fi
+  echo "$FK" > "$STATE.forkn"
+  [ "$FK" -ge "$FORK_CHECKS" ] && { FORKED=1; CANON=$P2; }
+fi
+SUSPECT=0; [ "${FK:-0}" -ge 1 ] && SUSPECT=1
+
+read -r MHIGH MMAX <<< "$(mem_caps)"
+if [ "${MHIGH:-max}" != max ] || [ "${MMAX:-max}" != max ]; then
+  act cap uncap "memory cap on the unit (memory.high=$MHIGH, memory.max=$MMAX) — nodes must never be capped"
+fi
+
+KIND=""; PROBLEM=""
+if [ "${LISTEN:-0}" -eq 0 ]; then KIND=p2p; PROBLEM="p2p listener on :$P2P_PORT is gone — the process runs but cannot talk to its peers"; fi
+if [ -z "$H" ]; then
+  R=$(( $(cat "$STATE.rpcdead" 2>/dev/null || echo 0) + 1 )); echo "$R" > "$STATE.rpcdead"
+  if [ -z "$KIND" ] && [ "$R" -ge "$RPC_DEAD_CHECKS" ]; then KIND=rpc; PROBLEM="RPC on :$RPC_PORT silent for $R checks while the process runs"; fi
+else
+  echo 0 > "$STATE.rpcdead"
+  PREV=$(cat "$STATE.h" 2>/dev/null || echo "")
+  STALL=$(cat "$STATE.stall" 2>/dev/null || echo 0)
+  NB=$(cat "$STATE.behindn" 2>/dev/null || echo 0)
+  PREVLAG=$(cat "$STATE.lag" 2>/dev/null)
+  if [ "$H" = "$PREV" ]; then STALL=$((STALL + 1)); else STALL=0; fi
+  # Behind AND not closing the gap. A node replaying a backlog is behind and working;
+  # restarting it throws the work away (on 2026-08-28 exactly that loop cost the chain).
+  if [ "$LAG" -gt "$BEHIND_ALARM" ] && { [ -z "$PREVLAG" ] || [ "$LAG" -ge "$PREVLAG" ]; }; then NB=$((NB + 1)); else NB=0; fi
+  echo "$H" > "$STATE.h"; echo "$STALL" > "$STATE.stall"; echo "$NB" > "$STATE.behindn"; echo "$LAG" > "$STATE.lag"
+  # A frozen archive keeps old history on purpose and is not meant to follow the chain:
+  # keep it running, never call it stuck.
+  if [ -z "$KIND" ] && [ "$ROLE" != frozen ]; then
+    if [ "$STALL" -ge "$STALL_CHECKS" ] && [ "$LAG" -gt 0 ]; then KIND=stuck; PROBLEM="stuck at $H for $STALL checks while the chain is $LAG blocks ahead"
+    elif [ "$NB" -ge "$BEHIND_CHECKS" ]; then KIND=behind; PROBLEM="$LAG blocks behind the chain (at $H) and not closing the gap for $NB checks"
+    fi
+  fi
+fi
+
+# Memory. On 2026-09-15 the nodes serving an archive's catch-up grew to 6-9 GB and
+# the kernel OOM-killed validator node4 and node2 on tcc-vps (a restart brought each
+# back to ~0.5 GB). A controlled restart is better than an OOM kill in the middle of a
+# write, so: a node holding a large share of its host is restarted; so is the largest
+# TCC node when the host itself is running out. A small node on a crowded host is
+# left alone — restarting it frees nothing.
+FREE=$(free_mb); RSS=$(rss_mb); TOTAL=$(host_total_mb); OTHER=$(biggest_other_mb)
+if [ -z "$KIND" ] && [ -n "$RSS" ] && [ -n "$TOTAL" ]; then
+  if [ "$RSS" -gt $((TOTAL * RSS_SHARE_PCT / 100)) ]; then
+    KIND=mem; PROBLEM="using ${RSS} MB — more than ${RSS_SHARE_PCT}% of the host's ${TOTAL} MB"
+  elif [ "${FREE:-99999}" -lt "$HOST_LOW_MB" ] && [ "$RSS" -ge "$HOG_MIN_MB" ] && [ "$RSS" -ge "${OTHER:-0}" ]; then
+    KIND=mem; PROBLEM="host down to ${FREE} MB available and this node is its largest TCC process (${RSS} MB) — restarting before the kernel OOM-kills it"
+  fi
+fi
+
+# Scheduled weekly restart. NOTHING IS WRONG when this fires: a process up for weeks
+# holds RAM and connection state that only a fresh one clears, and the cheap moment to
+# do that is while the node is healthy and the chain has quorum to spare — not at 3 a.m.
+# when the memory rule finally trips. So it happens only on a node that is answering,
+# in sync, not forked, on a chain that is visibly advancing, and for a validator only
+# when the other two are voting; otherwise this tick is skipped in silence and the next
+# one inside the hour tries again. It costs one restart from the day's budget.
+if [ -z "$KIND" ] && [ "$ROLE" != frozen ] && [ "$FORKED" = 0 ] && [ "$SUSPECT" = 0 ] \
+   && [ -n "$H" ] && [ "$LAG" -le "$BEHIND_ALARM" ]; then
+  AGE=$(proc_age); AGE=${AGE:-0}
+  SLOT=$(weekly_slot); INTO=$(( ( $(now) - SLOT + WEEKLY ) % WEEKLY ))
+  DUE=0
+  [ "$AGE" -ge "$WEEKLY_MIN_AGE" ] && [ "$INTO" -lt "$WEEKLY_WINDOW" ] && DUE=1
+  [ "$AGE" -ge "$WEEKLY_MAX_AGE" ] && DUE=1
+  if [ "$DUE" = 1 ] && [ -n "$TIP" ] && [ -n "$PREVTIP" ] && [ "$TIP" -gt "$PREVTIP" ] \
+     && { [ "$ROLE" != validator ] || { [ -n "$STAKING" ] && validator_safe "$TIP" "$PREVTIP" quick >/dev/null; }; }; then
+    KIND=weekly
+    PROBLEM="scheduled weekly restart — nothing is wrong: up $(( AGE / 86400 )) days, in sync at $H, and this node's slot in the week is now"
+  fi
+fi
+
+if [ "$FORKED" = 1 ]; then
+  PROBLEM="finalized block $H here is ${OWN:0:12}, the chain's is ${CANON:0:12} (rpc2 and rpc3 agree) — this node finalized a branch the chain left; no restart can fix that"
+  if NOWIPE=$(never_wipe); then
+    raise forked "$PROBLEM — never wiped: $NOWIPE, and its history would go; rebuild it with rebuild-obs2.sh / backfill-history.sh"
+  elif [ -z "$(snapshot_peer)" ]; then
+    raise forked "$PROBLEM — no snapshot_peer configured to re-sync from; needs a human"
+  elif [ "$(peer_hash "$H")" != "$CANON" ]; then
+    raise forked "$PROBLEM — its snapshot_peer $(snapshot_peer) does not show the chain's block $H either; not re-syncing from it"
+  elif [ "$ROLE" = validator ] && [ -z "$STAKING" ]; then
+    raise forked "$PROBLEM — this validator's staking address is not configured for the quorum check"
+  elif [ "$ROLE" = validator ] && ! WHY=$(validator_safe "$TIP" "$PREVTIP"); then
+    raise forked "$PROBLEM — not re-syncing a validator now: $WHY"
+  else
+    act forked resync "$PROBLEM — wiping its database and fast-syncing from $(snapshot_peer)"
+  fi
+  KIND=""   # nothing else applies to a forked node
+elif [ "$SUSPECT" = 1 ]; then
+  # Looks forked once, not yet confirmed. A forked node also looks stuck and behind, and
+  # restarting it for that only churns; wait one check for the verdict.
+  case "$KIND" in stuck|behind) KIND="" ;; esac
+  ACTIVE="${ACTIVE}forked "
+fi
+
+if [ -n "$KIND" ]; then
+  case "$ROLE" in
+    validator)
+      if [ -z "$STAKING" ]; then
+        raise "$KIND" "$PROBLEM — not restarting: this validator's staking address is not configured for the quorum check"
+      elif WHY=$(validator_safe "$TIP" "$PREVTIP"); then
+        act "$KIND" restart "$PROBLEM"
+      else
+        raise "$KIND" "$PROBLEM — not restarting a validator now: $WHY"
+      fi ;;
+    archive)
+      if [ "$KIND" = stuck ] || [ "$KIND" = behind ]; then
+        NEXT=$((H + 1))
+        if public_has_block "$NEXT"; then
+          act "$KIND" restart "$PROBLEM — block $NEXT is available, restarting to re-fetch it"
+        else
+          raise "$KIND" "$PROBLEM — block $NEXT was not found through the public RPC and no peer has supplied it: it may be missing, or this node holds a block the chain later left. A restart cannot fix either, and an archive is never re-synced from a snapshot — needs a human"
+        fi
+      else
+        act "$KIND" restart "$PROBLEM"
+      fi ;;
+    *) act "$KIND" restart "$PROBLEM" ;;
+  esac
+fi
+
+if [ "${FREE:-99999}" -lt 1024 ] && [ "$KIND" != mem ]; then
+  raise hostmem "host has only ${FREE} MB available — a node OOM is close (this node, ${RSS:-?} MB, is not the one to restart)"
+fi
+
+# Not while the guard is reporting a problem or holding off: whoever is looking at the
+# incident may want what is lying around. The age gate is what makes that safe, though
+# — this check alone would still sweep on the first quiet tick of a slow failure.
+if [ -z "$KIND" ] && [ -z "${HOLD:-}" ] && [ ! -e "$STATE.hold" ]; then
+  SWEPT=$(cat "$STATE.swept" 2>/dev/null || echo 0)
+  if [ $(( $(now) - SWEPT )) -ge "$STALE_SWEEP_GAP" ]; then
+    echo "$(now)" > "$STATE.swept"
+    stale_sweep
+  fi
+fi
+
+resolve_rest
+exit 0
