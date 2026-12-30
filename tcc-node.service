@@ -14,6 +14,10 @@ Wants=network-online.target
 [Service]
 Type=notify
 WatchdogSec=180
+# A fresh node fast-syncs BEFORE it reports ready (~1-3 min, longer on a slow link). The
+# default 90 s start timeout killed every first boot once and printed "Job for tcc-node.service
+# failed" to people who had installed correctly. A stalled fast-sync exits by itself (78).
+TimeoutStartSec=30min
 User=tcc
 Group=tcc
 WorkingDirectory=/opt/tcc
