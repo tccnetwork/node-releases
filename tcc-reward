@@ -3,6 +3,7 @@
 
   sudo tcc-reward link 0xYOUR_PAYOUT_WALLET   # join: prints a code + a link to sign with your wallet
   tcc-reward status                          # your streak, rate and earnings
+  sudo tcc-reward validator on|off           # validator program consent (asked once at link)
   (service) tcc-reward run                   # heartbeat every 5 minutes, started by systemd
 
 What it does: keeps its own reward key in /var/lib/tcc-reward (NOT the node's consensus key),
@@ -20,6 +21,17 @@ NS = "tcc-node-reward"
 KEY = f"{DIR}/key"
 STATE = f"{DIR}/state.json"
 EVERY = 300
+# Community validator program consent, shared with the dashboard (same user, tcc).
+VP_FILE = os.environ.get("TCC_VP_FILE", os.environ.get("TCC_DASH_DIR", "/opt/tcc/dashboard") + "/validator-program.json")
+VP_RESEND = 6 * 3600
+VP_TEXT = """TCC community validator program (testnet 91338)
+  When this node has been online 7 days in a row and your account is KYC-verified, TCC can
+  register it as a TESTNET validator, with TCC's own 1,000 TCC test stake. Nothing to sign,
+  nothing to pay: the dashboard points the node at that stake by itself (one restart).
+  A validator votes on blocks. If it goes offline it is paused (jailed); 3 pauses in 7 days
+  or 3 days offline and TCC withdraws the stake - your node just becomes a follower again.
+  Rewards go to your payout wallet. Stable validators are first in line for MAINNET later
+  (with their own stake). Change any time:  sudo tcc-reward validator on|off"""
 
 # Heartbeats must leave from the same IP our peers see on p2p, and p2p to our public peers is IPv4.
 # On dual-stack hosts HTTPS would otherwise prefer IPv6 and the IPs would not match.
@@ -62,7 +74,15 @@ def line_rpc(cmd):
     host, port = rpc_addr().rsplit(":", 1)
     with socket.create_connection((host, int(port)), 4) as s:
         s.sendall((cmd + "\n").encode()); s.settimeout(4)
-        return s.recv(4096).decode("ascii", "replace").strip()
+        buf = b""
+        while len(buf) < 64000:
+            chunk = s.recv(8192)
+            if not chunk:
+                break
+            buf += chunk
+            if buf.endswith(b"\n"):
+                break
+        return buf.decode("ascii", "replace").strip()
 
 
 def ensure_key():
@@ -103,6 +123,82 @@ def get(path):
             return e.code, {"error": str(e)}
 
 
+def vp_load():
+    try:
+        return json.load(open(VP_FILE))
+    except (OSError, ValueError):
+        return {}
+
+
+def vp_set(on):
+    os.makedirs(os.path.dirname(VP_FILE), exist_ok=True)
+    d = vp_load(); d.update({"optin": bool(on), "at": int(time.time())})
+    tmp = VP_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, VP_FILE)
+    if os.geteuid() == 0:
+        subprocess.run(["chown", "tcc:tcc", VP_FILE], check=False)
+
+
+def consensus_pubkey():
+    r = line_rpc("pubkey").split()
+    pk = r[r.index("pubkey") + 1] if "pubkey" in r and r.index("pubkey") + 1 < len(r) else (r[0] if len(r) == 1 else "")
+    return pk.lower() if re.fullmatch(r"[0-9a-fA-F]{3904}", pk or "") else None
+
+
+def vp_sync(st, force=False):
+    """Send the consent (and this node's consensus PUBLIC key) when it changed, else every 6 h."""
+    d = vp_load()
+    if "optin" not in d:
+        return
+    cpk = consensus_pubkey()
+    if not cpk:
+        return
+    import hashlib
+    h = hashlib.sha256(bytes.fromhex(cpk)).hexdigest()
+    optin = "1" if d["optin"] else "0"
+    last = st.get("vp") or {}
+    if not force and last.get("optin") == optin and last.get("cpk") == h and last.get("ok") \
+            and time.time() - last.get("t", 0) < VP_RESEND:
+        return
+    ts = str(int(time.time()))
+    code, r = post("/validator/optin", {"pk": " ".join(open(KEY + ".pub").read().split()[:2]), "ts": ts,
+                                        "optin": optin, "cpk": cpk, "sig": sign(f"{NS} vp-optin {ts} {optin} {h}")})
+    st["vp"] = {"t": int(ts), "optin": optin, "cpk": h, "ok": code == 200, "error": None if code == 200 else r.get("error")}
+    save(st)
+
+
+def cmd_validator(arg):
+    if arg not in ("on", "off"):
+        sys.exit("usage: sudo tcc-reward validator on|off")
+    vp_set(arg == "on")
+    st = load()
+    if os.path.exists(KEY) and st.get("payout"):
+        try:
+            vp_sync(st, force=True)
+        except Exception as e:
+            print(f"saved; the server will be told on the next heartbeat ({e})")
+    _fix_owner()
+    print("Validator program: " + ("ON - TCC may promote this node when it qualifies." if arg == "on"
+                                   else "OFF - this node stays a follower (a program stake, if any, is withdrawn)."))
+
+
+def ask_vp_consent():
+    """Asked once, at link. Non-interactive installs keep the default (off) - change later."""
+    if "optin" in vp_load():
+        return
+    flag = os.environ.get("TCC_VALIDATOR_OPTIN", "").lower()
+    if flag in ("1", "yes", "on", "0", "no", "off"):
+        vp_set(flag in ("1", "yes", "on")); return
+    if not sys.stdin.isatty():
+        return
+    print("\n" + VP_TEXT + "\n")
+    a = input("Join the validator program? [Y/n] ").strip().lower()
+    vp_set(a in ("", "y", "yes"))
+    print("Validator program: " + ("ON" if a in ("", "y", "yes") else "OFF") + "  (sudo tcc-reward validator on|off)")
+
+
 def cmd_link(payout):
     payout = payout.strip().lower()
     if not re.fullmatch(r"0x[0-9a-f]{64}", payout):
@@ -113,6 +209,7 @@ def cmd_link(payout):
     if code != 200:
         sys.exit(f"registration failed: {r.get('error', r)}")
     st = load(); st["payout"] = payout; save(st)
+    ask_vp_consent()
     _fix_owner()
     if r.get("status") in ("active", "waitlist", "candidate"):
         print(f"This node is already linked ({r['status']}) with this wallet.")
@@ -153,6 +250,10 @@ def cmd_status():
     print(f"earned       today {r['earned_today']:.3f} · total {r['earned_total']:.3f} · paid {r['paid_total']:.3f} TCC")
     if not r["program"]["started"]:
         print("program      starts 2027-01-01 00:00 UTC (heartbeats before that only keep you connected)")
+    d = vp_load(); vs = load().get("vp") or {}
+    print("validator    " + ("program ON" if d.get("optin") else "program OFF" if "optin" in d else "not asked yet")
+          + ("" if not vs else " · server " + ("ok" if vs.get("ok") else "error: " + str(vs.get("error"))))
+          + "  (sudo tcc-reward validator on|off)")
     last = load().get("last")
     if last:
         print(f"last beat    {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last['t']))} — "
@@ -181,6 +282,10 @@ def cmd_run():
         if os.path.exists(KEY) and st.get("payout"):
             try:
                 beat(st)
+                try:
+                    vp_sync(load())
+                except Exception as e:
+                    print("vp_sync:", e, flush=True)
             except Exception as e:
                 st["last"] = {"t": int(time.time()), "counted": False, "reason": f"local error: {e}"}
                 save(st)
@@ -201,6 +306,10 @@ if __name__ == "__main__":
         cmd_link(a[1])
     elif a[:1] == ["status"]:
         cmd_status()
+    elif a[:1] == ["validator"] and len(a) == 2:
+        if os.geteuid() != 0:
+            sys.exit("run with sudo: sudo tcc-reward validator on|off")
+        cmd_validator(a[1])
     elif a[:1] == ["run"]:
         cmd_run()
     else:

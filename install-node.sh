@@ -314,6 +314,10 @@ REPO = "tccnetwork/node-releases"
 PUBLIC_RPC = ["https://rpc2.pitoall.com/rpc", "https://rpc3.pitoall.com/rpc"]
 SUPPORT = "help.tcc.network@gmail.com"
 WALLET_PAGE = "https://network3.pitoall.com/wallet/validator.html"
+# Community validator program (testnet 91338): consent lives here; tcc-reward sends it (signed).
+VP_FILE = STATE_DIR + "/validator-program.json"
+VP_OWNER = os.environ.get("TCC_VP_OWNER", "0x609f7ab156fc6b159a2b242f76fb30014af5d7b00719bf535bbdcf9cc677db16").lower().removeprefix("0x")   # TCC program wallet
+VP_TAG = b"tcc-vp-vault-v1:"
 REWARD_DIR = os.environ.get("TCC_REWARD_DIR", "/var/lib/tcc-reward")
 REWARD_API = os.environ.get("TCC_REWARD_API", "https://pitoall.com/run-a-node/api/rewards")
 ACCOUNT_API = os.environ.get("TCC_ACCOUNT_API", "https://ram2.pitoall.com")
@@ -815,6 +819,11 @@ def activate():
         return False, "The stake at that address belongs to a different owner than your application. Nothing was changed."
     if conf_value("staking_address") == vault:
         return True, "Already set. Check the Status tab: the role should become validator once you enter the set (at an epoch boundary)."
+    set_staking(vault)
+    return True, "staking_address set. The node is restarting; in about a minute the Status tab shows the key check."
+
+
+def set_staking(vault):
     text = open(CONF).read()
     if re.search(r'^\s*staking_address\s*=', text, re.M):
         text = re.sub(r'^\s*staking_address\s*=.*$', 'staking_address = "%s"' % vault, text, count=1, flags=re.M)
@@ -829,7 +838,88 @@ def activate():
     # A root-owned systemd path unit watches this file and restarts the node: the
     # dashboard itself has no privilege to do it.
     open(RESTART_REQ, "w").write(str(int(time.time())))
-    return True, "staking_address set. The node is restarting; in about a minute the Status tab shows the key check."
+
+
+# ---------------------------------------------------------------- validator program
+def vp_load():
+    try:
+        return json.load(open(VP_FILE))
+    except (OSError, ValueError):
+        return {}
+
+
+def vp_save(d):
+    tmp = VP_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, VP_FILE)
+
+
+def my_cpk():
+    pk = fields(ask("pubkey").replace("\n", " ")).get("pubkey") or ""
+    return pk.lower() if re.fullmatch(r"[0-9a-fA-F]{3904}", pk) else None
+
+
+def vp_vault(cpk):
+    import hashlib
+    return hashlib.sha256(VP_TAG + bytes.fromhex(cpk)).hexdigest()
+
+
+def vp_adopt_once():
+    """When TCC has registered a program stake for THIS node's key, point the node at it (one restart).
+    Checks: consent on, no staking_address set yet, stake exists at the vault derived from our own key,
+    its owner is the TCC program wallet, and the node is in sync."""
+    d = vp_load()
+    if not d.get("optin") or conf_value("staking_address") or len(VP_OWNER) != 64:
+        return
+    cpk = my_cpk()
+    if not cpk:
+        return
+    vault = vp_vault(cpk)
+    sa = chain_stake(vault)
+    if not sa or sa.get("owner", "").lower().removeprefix("0x") != VP_OWNER:
+        return
+    st = fields(ask("status"))
+    net = cached("net", 10, network_height)
+    fin = int(st["finalized"]) if st.get("finalized", "").isdigit() else None
+    if fin is None or net is None or net - fin > 3:
+        return                      # wait until in sync: a restart while behind only costs more catch-up
+    set_staking(vault)
+    d.update({"adopted": int(time.time()), "vault": vault}); vp_save(d)
+
+
+def vp_loop():
+    time.sleep(60)
+    while True:
+        try:
+            vp_adopt_once()
+        except Exception as e:
+            print("vp_adopt:", e, flush=True)
+        time.sleep(600)
+
+
+def vp_info():
+    d = vp_load()
+    out = {"optin": d.get("optin"), "asked": "optin" in d, "adopted": d.get("adopted"),
+           "staking_address": conf_value("staking_address")}
+    try:
+        pk = " ".join(open(REWARD_DIR + "/key.pub").read().split()[:2])
+    except OSError:
+        out["error"] = "not joined: run  sudo tcc-reward link 0xYOUR_PAYOUT_WALLET  first"
+        return out
+    try:
+        out["sent"] = json.load(open(REWARD_DIR + "/state.json")).get("vp")
+    except (OSError, ValueError):
+        out["sent"] = None
+    from urllib.parse import quote
+    try:
+        with urllib.request.urlopen(REWARD_API + "/validator/status?pk=" + quote(pk), timeout=10) as r:
+            out["road"] = json.load(r)
+    except urllib.error.HTTPError as e:
+        out["error"] = "not registered on the reward server" if e.code == 404 else "reward server answered %d" % e.code
+    except Exception:
+        out["error"] = "reward server unreachable - try again later"
+    return out
 
 
 # ---------------------------------------------------------------- http
@@ -868,6 +958,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self._send(200, mining_status())
         if self.path == "/api/rewards":
             return self._send(200, cached("rewards", 60, rewards))
+        if self.path == "/api/vp":
+            return self._send(200, cached("vp", 30, vp_info))
         if self.path == "/api/ip":
             return self._send(200, {"ip": cached("ip", 3600, public_ip)})
         return self._send(404, {"error": "not found"})
@@ -911,6 +1003,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 except OSError:
                     pass
             return self._send(200, {"ok": True})
+        if self.path == "/api/vp/optin":
+            d = vp_load(); d.update({"optin": bool(body.get("on")), "at": int(time.time())}); vp_save(d)
+            _cache.pop("vp", None)
+            return self._send(200, {"ok": True, "optin": d["optin"]})
         if self.path == "/api/activate":
             ok, msg = activate()
             return self._send(200 if ok else 409, {"ok": ok, "message": msg})
@@ -945,7 +1041,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
 .hide{display:none}
 </style></head><body>
 <header><h1>TCC node</h1><span id="pill">loading…</span><span class="s" id="checked"></span></header>
-<nav><button data-t="status" class="on">Status</button><button data-t="rewards">Rewards</button><button data-t="mining">Mining</button><button data-t="rules">Rules</button><button data-t="validator">Become a validator</button></nav>
+<nav><button data-t="status" class="on">Status</button><button data-t="rewards">Rewards</button><button data-t="mining">Mining</button><button data-t="rules">Rules</button><button data-t="validator">Validator roadmap</button></nav>
 <main>
 <section id="t-status">
   <div class="grid" id="cards"></div>
@@ -998,15 +1094,20 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
   </ol></div>
   <h2>The path</h2>
   <div class="card"><ol class="steps">
-   <li>Run as a follower for at least a week with good uptime (the Status tab records it).</li>
-   <li>Fill in <i>Become a validator</i> and send the application to TCC.</li>
-   <li>When approved, open the signing link from step 3 and sign with your <b>owner wallet</b> (this sets the payout wallet on chain).</li>
-   <li>Press <i>Point this node at my stake</i>; the dashboard checks the key matches.</li>
-  </ol><p class="s">Full guide: <a href="https://github.com/tccnetwork/node-releases/blob/main/GUIDE.md" target="_blank" rel="noopener">GUIDE.md</a></p></div>
+   <li><b>Follower</b>: join the validator program (tab <i>Validator roadmap</i>), keep the node online 7 days in a row, with a KYC-verified account.</li>
+   <li><b>Testnet validator</b>: TCC registers the node with TCC's own test stake - nothing to sign. The dashboard points the node at it by itself (one restart). 7 days of zero-weight probation, then full weight.</li>
+   <li><b>Mainnet candidate</b>: 30 days as a stable testnet validator puts you first in line for mainnet (own stake; rules published before launch).</li>
+  </ol><p class="s">Prefer your own stake now? Use the application at the bottom of <i>Validator roadmap</i>.</p><p class="s">Full guide: <a href="https://github.com/tccnetwork/node-releases/blob/main/GUIDE.md" target="_blank" rel="noopener">GUIDE.md</a></p></div>
 </section>
 
 <section id="t-validator" class="hide">
-  <div class="note">Becoming a validator is by application while the network grows: a validator that goes offline can stop the chain for everyone, so TCC admits new validators one at a time. Nothing here needs a private key.</div>
+  <h2>Your validator roadmap</h2>
+  <div class="card" id="vpcard"><span class="s">Loading…</span></div>
+  <div class="card" style="margin-top:12px"><h3>Validator program</h3>
+   <div class="s">TCC promotes nodes <b>one per day</b> and keeps community validators under <b>25%</b> of the vote, so a node that goes offline can never stop the chain. Nothing to sign, nothing to pay on testnet.</div>
+   <div id="vpopt" style="margin-top:8px"></div></div>
+  <details style="margin-top:18px"><summary class="s" style="cursor:pointer">Advanced: apply as a validator with your OWN stake</summary>
+  <div class="note" style="margin-top:10px">Becoming a validator is by application while the network grows: a validator that goes offline can stop the chain for everyone, so TCC admits new validators one at a time. Nothing here needs a private key.</div>
   <h2>1 · Your application</h2>
   <div class="card">
    <label>Owner wallet address - the wallet that will sign the registration (keep it off this server)</label><input id="owner" placeholder="64 hex characters">
@@ -1028,15 +1129,53 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:12.5px;word-break:
   <h2>4 · After the registration is on chain</h2>
   <div class="card"><div id="stake" class="s"></div><button class="p" id="act">Point this node at my stake</button> <span id="actMsg" class="s"></span>
    <p class="s">This writes your staking address into node.toml and restarts the node once. It refuses unless the chain already has that stake under your owner wallet.</p></div>
+  </details>
 </section>
 </main>
 <script>
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=n=>n==null?'–':Number(n).toLocaleString('en-US');
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{document.querySelectorAll('nav button').forEach(x=>x.classList.toggle('on',x===b));
-  ['status','rewards','mining','rules','validator'].forEach(t=>$('t-'+t).classList.toggle('hide',t!==b.dataset.t)); if(b.dataset.t==='validator')loadApp(); if(b.dataset.t==='rewards')loadRewards(); if(b.dataset.t==='mining')loadMining();});
+  ['status','rewards','mining','rules','validator'].forEach(t=>$('t-'+t).classList.toggle('hide',t!==b.dataset.t)); if(b.dataset.t==='validator'){loadApp();loadVP()} if(b.dataset.t==='rewards')loadRewards(); if(b.dataset.t==='mining')loadMining();});
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-TCC-Dashboard':'1'},body:JSON.stringify(b||{})}).then(r=>r.json());
 function card(k,v,s,cls){return `<div class="card"><div class="k">${k}</div><div class="v ${cls||''}">${v}</div><div class="s">${s||''}</div></div>`}
+function dur(s){s=Math.max(0,s|0);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600);return d?d+' d '+h+' h':h+' h'}
+async function loadVP(){
+  let v;try{v=await fetch('/api/vp').then(r=>r.json())}catch(e){$('vpcard').innerHTML='<span class="warn">dashboard unreachable</span>';return}
+  const on=!!v.optin;
+  $('vpopt').innerHTML=`Status: <b class="${on?'ok':'warn'}">${on?'joined':(v.asked?'not joined':'not asked yet')}</b>
+    <button class="${on?'g':'p'}" id="vptog">${on?'Leave the program':'Join the program'}</button>
+    ${v.sent?`<div class="s">Last sent to TCC ${new Date(v.sent.t*1000).toLocaleString()}: ${v.sent.ok?'<span class="ok">received</span>':'<span class="warn">'+esc(v.sent.error||'error')+'</span>'}</div>`:(on?'<div class="s">The reward service sends your choice to TCC within 5 minutes.</div>':'')}`;
+  $('vptog').onclick=async()=>{if(on&&!confirm('Leave the validator program? A program stake, if any, is withdrawn and the node becomes a follower again.'))return;
+    await post('/api/vp/optin',{on:!on});setTimeout(loadVP,300)};
+  if(v.error||!v.road){$('vpcard').innerHTML=`<span class="warn">${esc(v.error||'no data yet')}</span>`;return}
+  const R=v.road,t1=R.tier1,t2=R.tier2,ck=b=>b?'<span class="ok">✔</span>':'<span class="s">○</span>';
+  const pct=Math.min(100,Math.round(100*t1.streak_secs/t1.streak_needed));
+  const step=(n,title,body,cur,done)=>`<div style="display:flex;gap:12px;padding:10px 0;border-bottom:1px solid var(--line)">
+     <div style="min-width:30px;height:30px;border-radius:99px;display:flex;align-items:center;justify-content:center;font-weight:600;
+       background:${done?'var(--ok)':cur?'var(--acc)':'var(--line)'};color:${done||cur?'#fff':'var(--mute)'}">${done?'✔':n}</div>
+     <div style="flex:1"><b>${title}</b>${cur?' <span class="s">(you are here)</span>':''}<div class="s">${body}</div></div></div>`;
+  const vsDays=t2.validator_since?Math.floor((Date.now()/1000-t2.validator_since)/86400):0;
+  $('vpcard').innerHTML=
+    step(1,'Follower - testnet 91338',
+      `${ck(t1.optin)} joined the validator program<br>${ck(t1.kyc_active)} account KYC-verified and rewards <i>active</i><br>
+       ${ck(t1.streak_secs>=t1.streak_needed)} online 7 days in a row: ${dur(t1.streak_secs)} of 7 d
+       <div style="height:6px;background:var(--line);border-radius:9px;margin:4px 0 2px"><div style="height:6px;width:${pct}%;background:var(--acc);border-radius:9px"></div></div>
+       ${t1.queue_position&&R.tier===1&&t1.optin&&t1.kyc_active?`Place in line: <b>${t1.queue_position}</b> (TCC promotes one node per day while the chain is healthy).`:''}
+       ${R.reason?'<br><span class="warn">'+esc(R.reason)+'</span>':''}${R.stage==='demoted'?'<br><span class="warn">The program stake was withdrawn. Keep the node stable for a week, then e-mail help.tcc.network@gmail.com to be considered again.</span>':''}`,
+      R.tier===1,R.tier>1)+
+    step(2,'Testnet validator',
+      `TCC registers this node with a ${fmt(t2.self_stake_tcc)} TCC test stake (owned by TCC) - nothing to sign.
+       The dashboard then points the node at it by itself (one restart).<br>
+       7 days of <b>probation</b> at zero weight (sign at least 98% of blocks), then weight 25% → 50% → 100%, one day each.
+       ${t2.vault?`<br>Stake address <span class="mono">${esc(t2.vault)}</span>`:''}
+       ${t2.validator_since?`<br>Validator for <b>${vsDays}</b> of ${t2.days_needed} days · jailed ${t2.jails_7d}× in the last 7 days (3 = stake withdrawn)`:''}
+       ${v.adopted?'<br><span class="ok">Node pointed at the stake '+new Date(v.adopted*1000).toLocaleString()+'</span>':''}`,
+      R.tier===2,R.tier>2)+
+    step(3,'Mainnet validator',
+      `After ${t2.days_needed} days as a stable testnet validator you are first in line for mainnet. ${esc(R.tier3.note)}`,
+      R.tier===3,false);
+}
 let S={};
 async function refresh(){
   try{S=await fetch('/api/status').then(r=>r.json())}catch(e){$('pill').textContent='dashboard unreachable';return}
@@ -1145,6 +1284,7 @@ refresh();setInterval(refresh,10000);
 if __name__ == "__main__":
     threading.Thread(target=uptime_loop, daemon=True).start()
     threading.Thread(target=mining_loop, daemon=True).start()
+    threading.Thread(target=vp_loop, daemon=True).start()
     srv = http.server.ThreadingHTTPServer(LISTEN, H)
     print("tcc-dashboard on http://%s:%d" % LISTEN, flush=True)
     srv.serve_forever()
@@ -1185,6 +1325,7 @@ TCC_DASHBOARD_EOF
 
   sudo tcc-reward link 0xYOUR_PAYOUT_WALLET   # join: prints a code + a link to sign with your wallet
   tcc-reward status                          # your streak, rate and earnings
+  sudo tcc-reward validator on|off           # validator program consent (asked once at link)
   (service) tcc-reward run                   # heartbeat every 5 minutes, started by systemd
 
 What it does: keeps its own reward key in /var/lib/tcc-reward (NOT the node's consensus key),
@@ -1202,6 +1343,17 @@ NS = "tcc-node-reward"
 KEY = f"{DIR}/key"
 STATE = f"{DIR}/state.json"
 EVERY = 300
+# Community validator program consent, shared with the dashboard (same user, tcc).
+VP_FILE = os.environ.get("TCC_VP_FILE", os.environ.get("TCC_DASH_DIR", "/opt/tcc/dashboard") + "/validator-program.json")
+VP_RESEND = 6 * 3600
+VP_TEXT = """TCC community validator program (testnet 91338)
+  When this node has been online 7 days in a row and your account is KYC-verified, TCC can
+  register it as a TESTNET validator, with TCC's own 1,000 TCC test stake. Nothing to sign,
+  nothing to pay: the dashboard points the node at that stake by itself (one restart).
+  A validator votes on blocks. If it goes offline it is paused (jailed); 3 pauses in 7 days
+  or 3 days offline and TCC withdraws the stake - your node just becomes a follower again.
+  Rewards go to your payout wallet. Stable validators are first in line for MAINNET later
+  (with their own stake). Change any time:  sudo tcc-reward validator on|off"""
 
 # Heartbeats must leave from the same IP our peers see on p2p, and p2p to our public peers is IPv4.
 # On dual-stack hosts HTTPS would otherwise prefer IPv6 and the IPs would not match.
@@ -1244,7 +1396,15 @@ def line_rpc(cmd):
     host, port = rpc_addr().rsplit(":", 1)
     with socket.create_connection((host, int(port)), 4) as s:
         s.sendall((cmd + "\n").encode()); s.settimeout(4)
-        return s.recv(4096).decode("ascii", "replace").strip()
+        buf = b""
+        while len(buf) < 64000:
+            chunk = s.recv(8192)
+            if not chunk:
+                break
+            buf += chunk
+            if buf.endswith(b"\n"):
+                break
+        return buf.decode("ascii", "replace").strip()
 
 
 def ensure_key():
@@ -1285,6 +1445,82 @@ def get(path):
             return e.code, {"error": str(e)}
 
 
+def vp_load():
+    try:
+        return json.load(open(VP_FILE))
+    except (OSError, ValueError):
+        return {}
+
+
+def vp_set(on):
+    os.makedirs(os.path.dirname(VP_FILE), exist_ok=True)
+    d = vp_load(); d.update({"optin": bool(on), "at": int(time.time())})
+    tmp = VP_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(d, f)
+    os.replace(tmp, VP_FILE)
+    if os.geteuid() == 0:
+        subprocess.run(["chown", "tcc:tcc", VP_FILE], check=False)
+
+
+def consensus_pubkey():
+    r = line_rpc("pubkey").split()
+    pk = r[r.index("pubkey") + 1] if "pubkey" in r and r.index("pubkey") + 1 < len(r) else (r[0] if len(r) == 1 else "")
+    return pk.lower() if re.fullmatch(r"[0-9a-fA-F]{3904}", pk or "") else None
+
+
+def vp_sync(st, force=False):
+    """Send the consent (and this node's consensus PUBLIC key) when it changed, else every 6 h."""
+    d = vp_load()
+    if "optin" not in d:
+        return
+    cpk = consensus_pubkey()
+    if not cpk:
+        return
+    import hashlib
+    h = hashlib.sha256(bytes.fromhex(cpk)).hexdigest()
+    optin = "1" if d["optin"] else "0"
+    last = st.get("vp") or {}
+    if not force and last.get("optin") == optin and last.get("cpk") == h and last.get("ok") \
+            and time.time() - last.get("t", 0) < VP_RESEND:
+        return
+    ts = str(int(time.time()))
+    code, r = post("/validator/optin", {"pk": " ".join(open(KEY + ".pub").read().split()[:2]), "ts": ts,
+                                        "optin": optin, "cpk": cpk, "sig": sign(f"{NS} vp-optin {ts} {optin} {h}")})
+    st["vp"] = {"t": int(ts), "optin": optin, "cpk": h, "ok": code == 200, "error": None if code == 200 else r.get("error")}
+    save(st)
+
+
+def cmd_validator(arg):
+    if arg not in ("on", "off"):
+        sys.exit("usage: sudo tcc-reward validator on|off")
+    vp_set(arg == "on")
+    st = load()
+    if os.path.exists(KEY) and st.get("payout"):
+        try:
+            vp_sync(st, force=True)
+        except Exception as e:
+            print(f"saved; the server will be told on the next heartbeat ({e})")
+    _fix_owner()
+    print("Validator program: " + ("ON - TCC may promote this node when it qualifies." if arg == "on"
+                                   else "OFF - this node stays a follower (a program stake, if any, is withdrawn)."))
+
+
+def ask_vp_consent():
+    """Asked once, at link. Non-interactive installs keep the default (off) - change later."""
+    if "optin" in vp_load():
+        return
+    flag = os.environ.get("TCC_VALIDATOR_OPTIN", "").lower()
+    if flag in ("1", "yes", "on", "0", "no", "off"):
+        vp_set(flag in ("1", "yes", "on")); return
+    if not sys.stdin.isatty():
+        return
+    print("\n" + VP_TEXT + "\n")
+    a = input("Join the validator program? [Y/n] ").strip().lower()
+    vp_set(a in ("", "y", "yes"))
+    print("Validator program: " + ("ON" if a in ("", "y", "yes") else "OFF") + "  (sudo tcc-reward validator on|off)")
+
+
 def cmd_link(payout):
     payout = payout.strip().lower()
     if not re.fullmatch(r"0x[0-9a-f]{64}", payout):
@@ -1295,6 +1531,7 @@ def cmd_link(payout):
     if code != 200:
         sys.exit(f"registration failed: {r.get('error', r)}")
     st = load(); st["payout"] = payout; save(st)
+    ask_vp_consent()
     _fix_owner()
     if r.get("status") in ("active", "waitlist", "candidate"):
         print(f"This node is already linked ({r['status']}) with this wallet.")
@@ -1335,6 +1572,10 @@ def cmd_status():
     print(f"earned       today {r['earned_today']:.3f} · total {r['earned_total']:.3f} · paid {r['paid_total']:.3f} TCC")
     if not r["program"]["started"]:
         print("program      starts 2027-01-01 00:00 UTC (heartbeats before that only keep you connected)")
+    d = vp_load(); vs = load().get("vp") or {}
+    print("validator    " + ("program ON" if d.get("optin") else "program OFF" if "optin" in d else "not asked yet")
+          + ("" if not vs else " · server " + ("ok" if vs.get("ok") else "error: " + str(vs.get("error"))))
+          + "  (sudo tcc-reward validator on|off)")
     last = load().get("last")
     if last:
         print(f"last beat    {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(last['t']))} — "
@@ -1363,6 +1604,10 @@ def cmd_run():
         if os.path.exists(KEY) and st.get("payout"):
             try:
                 beat(st)
+                try:
+                    vp_sync(load())
+                except Exception as e:
+                    print("vp_sync:", e, flush=True)
             except Exception as e:
                 st["last"] = {"t": int(time.time()), "counted": False, "reason": f"local error: {e}"}
                 save(st)
@@ -1383,6 +1628,10 @@ if __name__ == "__main__":
         cmd_link(a[1])
     elif a[:1] == ["status"]:
         cmd_status()
+    elif a[:1] == ["validator"] and len(a) == 2:
+        if os.geteuid() != 0:
+            sys.exit("run with sudo: sudo tcc-reward validator on|off")
+        cmd_validator(a[1])
     elif a[:1] == ["run"]:
         cmd_run()
     else:
